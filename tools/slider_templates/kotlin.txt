@@ -1,0 +1,33 @@
+package io.github.cheryvehiclesdk
+import org.json.JSONObject
+import java.net.URI
+import java.util.UUID
+class SliderSession(private val phone:String,private val clock:()->Double={System.nanoTime()/1e9}) {
+ companion object {const val PAGE_URL="@@PAGE_URL@@";const val APPKEY="@@APPKEY@@";const val SCENE="@@SCENE@@"}
+ private var lightSource:String?=null;private var lightNonce:String?=null
+ private val lightweightHTML=@@HTML_LITERAL@@
+ private val id=UUID.randomUUID().toString();private val deadline=clock()+@@TTL@@;private var current="pending";private var proof:JSONObject?=null
+ init{require(Regex("[0-9]{11}").matches(phone))}
+ val status:String get()=synchronized(this){if(current in listOf("pending","verified")&&clock()>=deadline){current="expired";proof=null};current}
+ override fun toString()="SliderSession(status=$status)"
+ @Synchronized fun descriptor():JSONObject=JSONObject().put("id",id).put("url",PAGE_URL+"?appkey="+APPKEY+"&scene="+SCENE).put("bridge_name","spBridge").put("status",status)
+ @Synchronized fun cancel(){if(status in listOf("pending","verified")){current="cancelled";proof=null}}
+ @Synchronized fun prepareLightweight(sourceURL:String):JSONObject{
+  require(status=="pending"&&lightSource==null);val u=URI(sourceURL)
+  val native=listOf("chery-captcha://local/slider.html","https://appassets.androidplatform.net/assets/chery_slider.html","resource://rawfile/chery_slider.html")
+  val loop=Regex("http://127\\.0\\.0\\.1:[1-9][0-9]{0,4}/chery_slider\\.html").matches(sourceURL)&&u.port in 1..65535
+  require(sourceURL in native||loop);val nonce=UUID.randomUUID().toString()+UUID.randomUUID().toString();lightSource=sourceURL;lightNonce=nonce
+  val script="if(window.top===window&&location.href==="+JSONObject.quote(sourceURL)+"){window.__CHERY_SLIDER_NONCE__="+JSONObject.quote(nonce)+";}"
+  return JSONObject().put("html",lightweightHTML.replaceFirst("__SDK_SLIDER_NONCE__",nonce)).put("source_url",sourceURL).put("bootstrap_script",script)
+ }
+ @Synchronized fun acceptMessage(message:String,sourceURL:String):String{
+  require(status=="pending");val u=URI(sourceURL);require(if(lightSource!=null)sourceURL==lightSource else (u.scheme=="https"&&u.host?.lowercase(java.util.Locale.ROOT)=="hybrid-sapp.chery.cn"&&u.port in listOf(-1,443)&&u.userInfo==null&&u.path=="/pages/switch/indexTX"));require(message.toByteArray(Charsets.UTF_8).size<=@@MAX_BYTES@@)
+  val root=JSONObject(message);if(lightSource!=null){require(root.opt("bridge_nonce")==lightNonce);if(root.opt("method")=="sliderError"){cancel();error("Verification component failed")}};if(root.opt("method")=="dismiss"){cancel();return "cancelled"};if(root.opt("method")!="sliderCaptcha")return "ignored"
+  val p=root.getJSONObject("data");val platform=p.opt("platform");require(platform is Number && platform.toDouble()==4.0)
+  for((k,limit)in mapOf("ticket" to 16384,"randstr" to 1024)){val v=p.opt(k);require(v is String&&v.isNotEmpty()&&v.toByteArray(Charsets.UTF_8).size<=limit&&!v.any{it.code<33||it.code==127})}
+  require(!p.getString("ticket").startsWith("terror_")&&!p.getString("ticket").startsWith("trerror_"));for(k in listOf("ret","errorCode"))if(p.has(k)){val v=p.get(k);require(v is Number&&v.toDouble()==0.0)}
+  for((k,v)in mapOf("appkey" to APPKEY,"scene" to SCENE)){require(!p.has(k)||p.opt(k)==v);p.put(k,v)};require(p.toString().toByteArray(Charsets.UTF_8).size<=@@MAX_BYTES@@)
+  proof=JSONObject(p.toString());current="verified";return "verified"
+ }
+ @Synchronized fun consume(phone:String):JSONObject{require(phone==this.phone&&status=="verified"&&proof!=null);val p=proof!!;proof=null;current="consumed";return JSONObject(p.toString())}
+}

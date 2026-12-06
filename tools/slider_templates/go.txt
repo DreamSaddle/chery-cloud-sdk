@@ -1,0 +1,32 @@
+package cherysdk
+import("context";"crypto/rand";"encoding/hex";"encoding/json";"fmt";"net/url";"regexp";"strconv";"strings";"sync";"time")
+const SliderPageURL="@@PAGE_URL@@"
+const SliderAppkey="@@APPKEY@@"
+const lightweightSliderHTML=@@HTML_LITERAL@@
+const SliderScene="@@SCENE@@"
+type SliderSession struct{mu sync.Mutex;phone,id,current,lightSource,lightNonce string;deadline time.Time;clock func()time.Time;proof map[string]any}
+func NewSliderSession(phone string)(*SliderSession,error){if !regexp.MustCompile(`^[0-9]{11}$`).MatchString(phone){return nil,fmt.Errorf("invalid phone")};b:=make([]byte,24);if _,e:=rand.Read(b);e!=nil{return nil,e};return &SliderSession{phone:phone,id:hex.EncodeToString(b),current:"pending",deadline:time.Now().Add(@@TTL@@*time.Second),clock:time.Now},nil}
+func(s *SliderSession)statusLocked()string{if (s.current=="pending"||s.current=="verified")&&!s.clock().Before(s.deadline){s.current="expired";s.proof=nil};return s.current}
+func(s *SliderSession)Status()string{s.mu.Lock();defer s.mu.Unlock();return s.statusLocked()}
+func(s *SliderSession)String()string{return "SliderSession(status="+s.Status()+")"}
+func(s *SliderSession)Descriptor()map[string]any{s.mu.Lock();defer s.mu.Unlock();return map[string]any{"id":s.id,"url":SliderPageURL+"?appkey="+SliderAppkey+"&scene="+SliderScene,"bridge_name":"spBridge","status":s.statusLocked()}}
+func(s *SliderSession)Cancel(){s.mu.Lock();defer s.mu.Unlock();if s.statusLocked()=="pending"||s.current=="verified"{s.current="cancelled";s.proof=nil}}
+func(s *SliderSession)PrepareLightweight(sourceURL string)(map[string]any,error){
+ s.mu.Lock();defer s.mu.Unlock();if s.statusLocked()!="pending"||s.lightSource!=""{return nil,fmt.Errorf("create a fresh slider session")}
+ native:=sourceURL=="chery-captcha://local/slider.html"||sourceURL=="https://appassets.androidplatform.net/assets/chery_slider.html"||sourceURL=="resource://rawfile/chery_slider.html"
+ loop:=regexp.MustCompile(`^http://127\.0\.0\.1:[1-9][0-9]{0,4}/chery_slider\.html$`).MatchString(sourceURL);if loop{u,_:=url.Parse(sourceURL);port,_:=strconv.Atoi(u.Port());loop=port>=1&&port<=65535}
+ if !native&&!loop{return nil,fmt.Errorf("invalid local page source")};b:=make([]byte,32);if _,e:=rand.Read(b);e!=nil{return nil,e};nonce:=hex.EncodeToString(b);s.lightSource=sourceURL;s.lightNonce=nonce
+ sourceJSON,_:=json.Marshal(sourceURL);nonceJSON,_:=json.Marshal(nonce);script:="if(window.top===window&&location.href==="+string(sourceJSON)+"){window.__CHERY_SLIDER_NONCE__="+string(nonceJSON)+";}"
+ return map[string]any{"html":strings.Replace(lightweightSliderHTML,"__SDK_SLIDER_NONCE__",nonce,1),"source_url":sourceURL,"bootstrap_script":script},nil
+}
+func(s *SliderSession)AcceptMessage(message,sourceURL string)(string,error){
+ s.mu.Lock();defer s.mu.Unlock();bad:=func()(string,error){return "",fmt.Errorf("invalid slider message, source or state")}
+ if s.statusLocked()!="pending"{return bad()};u,e:=url.Parse(sourceURL);if (s.lightSource!=""&&sourceURL!=s.lightSource)||(s.lightSource==""&&(e!=nil||u.Scheme!="https"||!strings.EqualFold(u.Hostname(),"hybrid-sapp.chery.cn")||(u.Port()!=""&&u.Port()!="443")||u.User!=nil||u.Path!="/pages/switch/indexTX"))||len(message)>@@MAX_BYTES@@{return bad()}
+ var root map[string]any;if json.Unmarshal([]byte(message),&root)!=nil||root==nil{return bad()};if s.lightSource!=""{if root["bridge_nonce"]!=s.lightNonce{return bad()};if root["method"]=="sliderError"{s.current="cancelled";return bad()}};if root["method"]=="dismiss"{s.current="cancelled";s.proof=nil;return "cancelled",nil};if root["method"]!="sliderCaptcha"{return "ignored",nil}
+ p,ok:=root["data"].(map[string]any);if !ok||p["platform"]!=float64(4){return bad()}
+ for key,limit:=range map[string]int{"ticket":16384,"randstr":1024}{v,ok:=p[key].(string);if !ok||len(v)==0||len(v)>limit{return bad()};for _,c:=range v{if c<33||c==127{return bad()}}}
+ if (strings.HasPrefix(p["ticket"].(string),"terror_")||strings.HasPrefix(p["ticket"].(string),"trerror_")){return bad()};for _,key:=range []string{"ret","errorCode"}{if v,ok:=p[key];ok&&v!=float64(0){return bad()}}
+ for k,v:=range map[string]string{"appkey":SliderAppkey,"scene":SliderScene}{if actual,ok:=p[k];ok&&actual!=v{return bad()};p[k]=v};encoded,e:=json.Marshal(p);if e!=nil||len(encoded)>@@MAX_BYTES@@{return bad()};var proof map[string]any;json.Unmarshal(encoded,&proof);s.proof=proof;s.current="verified";return "verified",nil
+}
+func(s *SliderSession)Consume(phone string)(map[string]any,error){s.mu.Lock();defer s.mu.Unlock();if phone!=s.phone||s.statusLocked()!="verified"||s.proof==nil{return nil,fmt.Errorf("slider result unavailable for this request")};p:=s.proof;s.proof=nil;s.current="consumed";return p,nil}
+func(c *Client)SendSMSCodeWithSlider(ctx context.Context,phone string,s *SliderSession)(any,error){if s==nil{return nil,fmt.Errorf("slider required")};p,e:=s.Consume(phone);if e!=nil{return nil,e};return c.SendSMSCode(ctx,phone,p)}

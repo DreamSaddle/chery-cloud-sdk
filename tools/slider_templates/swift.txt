@@ -1,0 +1,55 @@
+import Foundation
+public enum SliderVerificationError: Error {case invalidInput, invalidState, untrustedSource, failed}
+/// Bound, in-memory, one-use proof. The SMS service remains the authority on its validity.
+public final class SliderSession: @unchecked Sendable, CustomStringConvertible {
+  public static let pageURL="@@PAGE_URL@@"
+  public static let appkey="@@APPKEY@@", scene="@@SCENE@@"
+  private let lock=NSRecursiveLock();private let phone:String;private let deadline:Double;private let clock:@Sendable ()->Double
+  private var lightSource:String?;private var lightNonce:String?
+  private static let lightweightHTML=@@HTML_LITERAL@@
+  private let id=UUID().uuidString;private var current="pending";private var proof:JSON?
+  public init(phone:String,clock:@escaping @Sendable ()->Double={ProcessInfo.processInfo.systemUptime}) throws {
+    guard phone.range(of:"[0-9]{11}",options:.regularExpression)==phone.startIndex..<phone.endIndex else {throw SliderVerificationError.invalidInput}
+    self.phone=phone;self.clock=clock;deadline=clock()+@@TTL@@
+  }
+  private func locked<T>(_ action:() throws -> T) rethrows -> T {lock.lock();defer{lock.unlock()};return try action()}
+  public var status:String {locked{if ["pending","verified"].contains(current),clock()>=deadline{current="expired";proof=nil};return current}}
+  public var description:String {"SliderSession(status=\(status))"}
+  public func descriptor()->JSON {locked{.object(["id":.string(id),"url":.string(Self.pageURL+"?appkey="+Self.appkey+"&scene="+Self.scene),"bridge_name":.string("spBridge"),"status":.string(status)])}}
+  public func cancel(){locked{if ["pending","verified"].contains(status){current="cancelled";proof=nil}}}
+  public func prepareLightweight(sourceURL:URL)throws->JSON {try locked{
+    guard status=="pending",lightSource==nil else {throw SliderVerificationError.invalidState}
+    let source=sourceURL.absoluteString
+    let native=["chery-captcha://local/slider.html","https://appassets.androidplatform.net/assets/chery_slider.html","resource://rawfile/chery_slider.html"]
+    let loop=source.range(of:#"^http://127\.0\.0\.1:[1-9][0-9]{0,4}/chery_slider\.html$"#,options:.regularExpression) != nil
+    guard native.contains(source) || (loop && (1...65535).contains(sourceURL.port ?? 0)) else {throw SliderVerificationError.untrustedSource}
+    let nonce=UUID().uuidString+UUID().uuidString;lightSource=source;lightNonce=nonce
+    let script="if(window.top===window&&location.href===\(try JSON.string(source).compact())){window.__CHERY_SLIDER_NONCE__=\(try JSON.string(nonce).compact());}"
+    return .object(["html":.string(Self.lightweightHTML.replacingOccurrences(of:"__SDK_SLIDER_NONCE__",with:nonce,options:[],range:Self.lightweightHTML.range(of:"__SDK_SLIDER_NONCE__"))),"source_url":.string(source),"bootstrap_script":.string(script)])
+  }}
+  @discardableResult public func acceptMessage(_ message:String,sourceURL:URL) throws -> String {try locked{
+    guard status=="pending" else {throw SliderVerificationError.invalidState}
+    if let expected=lightSource {guard sourceURL.absoluteString==expected else {throw SliderVerificationError.untrustedSource}}else {
+    guard let c=URLComponents(url:sourceURL,resolvingAgainstBaseURL:false),c.scheme=="https",c.host?.lowercased()=="hybrid-sapp.chery.cn",c.port==nil || c.port==443,c.user==nil,c.password==nil,c.path=="/pages/switch/indexTX" else {throw SliderVerificationError.untrustedSource}
+    }
+    guard message.utf8.count<=@@MAX_BYTES@@ else {throw SliderVerificationError.invalidInput}
+    let root=try JSON.parse(message)
+    guard root.object != nil else {throw SliderVerificationError.invalidInput}
+    if lightSource != nil {guard root["bridge_nonce"] == .string(lightNonce!) else {throw SliderVerificationError.untrustedSource};if root["method"] == .string("sliderError"){cancel();throw SliderVerificationError.failed}}
+    if root["method"] == .string("dismiss"){cancel();return "cancelled"}
+    guard root["method"] == .string("sliderCaptcha") else{return "ignored"}
+    guard var p=root["data"].object,p["platform"] == .number(4) else {throw SliderVerificationError.invalidInput}
+    for (key,limit) in [("ticket",16384),("randstr",1024)] {guard case .string(let value)=p[key],!value.isEmpty,value.utf8.count<=limit,!value.unicodeScalars.contains(where:{$0.value<33 || $0.value==127}) else {throw SliderVerificationError.invalidInput}}
+    guard !p["ticket"]!.text.hasPrefix("terror_"),!p["ticket"]!.text.hasPrefix("trerror_"),(p["ret"]==nil || p["ret"] == .number(0)),(p["errorCode"]==nil || p["errorCode"] == .number(0)) else {throw SliderVerificationError.failed}
+    for (k,v) in [("appkey",Self.appkey),("scene",Self.scene)] {guard p[k]==nil || p[k] == .string(v) else {throw SliderVerificationError.invalidInput};p[k] = .string(v)}
+    let result=JSON.object(p);guard try result.compact().utf8.count<=@@MAX_BYTES@@ else {throw SliderVerificationError.invalidInput}
+    proof=result;current="verified";return "verified"
+  }}
+  public func consume(phone:String)throws->JSON {try locked{guard phone==self.phone,status=="verified",let result=proof else {throw SliderVerificationError.invalidState};proof=nil;current="consumed";return result}}
+}
+public extension CheryClient {
+  func sendSMSCode(phone:String,slider:SliderSession) async throws -> JSON {
+    let proof=try slider.consume(phone:phone)
+    return try await sendSMSCode(phone:phone,slideVerifyParam:proof)
+  }
+}

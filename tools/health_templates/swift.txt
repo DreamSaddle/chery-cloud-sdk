@@ -1,0 +1,46 @@
+import Foundation
+
+public enum VehicleHealth {
+  static let spec = try! JSON.parse(#"""
+@@SPEC@@
+"""#)
+  static func number(_ value:JSON,_ min:Double,_ max:Double)->Double? {
+    let text:String
+    switch value {case .string(let s):text=s.trimmingCharacters(in:.whitespacesAndNewlines);case .number(let n):return n.isFinite && (min...max).contains(n) ? n:nil;default:return nil}
+    guard text.range(of:#"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"#,options:.regularExpression)==text.startIndex..<text.endIndex,let n=Double(text),n.isFinite,(min...max).contains(n) else {return nil};return n
+  }
+  static func code(_ value:JSON)->String? {guard let n=number(value,0,255),n.rounded()==n else{return nil};return String(Int(n))}
+  public static func normalize(_ raw:JSON,protocolName:String,batteryMapping:[String:String]=[:])throws->JSON {
+    guard raw.object != nil,spec["protocols"].array!.contains(.string(protocolName)) else {throw CheryError.invalidInput}
+    let m=batteryMapping;let allowed=Set(spec["battery_mapping_keys"].array!.map{$0.text})
+    guard Set(m.keys).isSubset(of:allowed),m.values.allSatisfy({!$0.isEmpty && $0.utf8.count<=128}) else {throw CheryError.invalidInput}
+    for(k,v)in m where k.hasSuffix("_field") {guard v.range(of:"[A-Za-z][A-Za-z0-9_]*",options:.regularExpression)==v.startIndex..<v.endIndex else {throw CheryError.invalidInput}}
+    guard (m["voltage_field"] != nil)==(m["voltage_unit"] != nil),m["voltage_unit"]==nil || ["V","mV"].contains(m["voltage_unit"]!) else {throw CheryError.invalidInput}
+    let keys:Set<String>=["warning_field","warning_active","warning_normal"]
+    guard keys.isDisjoint(with:Set(m.keys)) || (keys.isSubset(of:Set(m.keys)) && m["warning_active"] != m["warning_normal"]) else {throw CheryError.invalidInput}
+    func optional(_ n:Double?)->JSON {n.map(JSON.number) ?? .null}
+    func source(_ name:String?)->JSON {name.map(JSON.string) ?? .null}
+    var tyres:[JSON]=[];var flags:[Bool?]=[]
+    for w in spec["wheels"].array! {
+      let stsp=protocolName=="stsp";let pressureSource:String;var pressure:Double?
+      if stsp {pressureSource=w["stsp_pressure"].text;pressure=number(raw[pressureSource],0,10).map{$0*100}}
+      else if raw.object![w["kpa"].text] != nil {pressureSource=w["kpa"].text;pressure=number(raw[pressureSource],0,1000)}
+      else {pressureSource=w["pressure"].text;let unit=raw.object!["tyreUnit"] == nil ? "bar":raw["tyreUnit"].text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased();if let scale=["bar":100.0,"kpa":1.0,"psi":6.894757293168][unit] {pressure=number(raw[pressureSource],0,1000/scale).map{$0*scale}}}
+      let tempSource=w[stsp ? "stsp_temperature":"temperature"].text
+      let alarmSource:String?=stsp ? nil:w["alarm"].text;let lowSource:String?=stsp ? nil:w["low_alarm"].text
+      let alarmRaw=alarmSource.map{raw[$0]} ?? .null;let lowRaw=lowSource.map{raw[$0]} ?? .null
+      let alarmCode=code(alarmRaw);let entry=alarmCode.map{spec["protocol_alarms"][protocolName][$0]} ?? .null
+      var conditions=entry["conditions"].array ?? [];let lowCode=spec["low_alarm_protocols"].array!.contains(.string(protocolName)) ? code(lowRaw):nil;let low:Bool?=lowCode=="0" ? false:(["1","2"].contains(lowCode ?? "") ? true:nil)
+      let extra=lowCode=="1" ? "abnormal":lowCode=="2" ? "low_pressure":"";if !extra.isEmpty && !conditions.contains(.string(extra)){conditions.append(.string(extra))}
+      let warning:Bool?=(entry != .null && alarmCode != "0") || low==true ? true:(entry != .null && alarmCode=="0" ? false:nil);flags.append(warning)
+      tyres.append(.object(["position":w["position"],"pressure_kpa":optional(pressure),"temperature_c":optional(number(raw[tempSource],-60,150)),"pressure_source":.string(pressureSource),"temperature_source":.string(tempSource),"alarm_source":source(alarmSource),"alarm_raw":alarmRaw,"alarm_code":source(alarmCode),"alarm_name":entry == .null ? .string("unknown"):entry["name"],"conditions":.array(conditions),"warning":warning.map(JSON.bool) ?? .null,"low_alarm_source":source(lowSource),"low_alarm_raw":lowRaw,"low_pressure_warning":low.map(JSON.bool) ?? .null,"status":.string(warning==true ? "warning":warning==false ? "normal":"unknown")]))
+    }
+    var voltage=m["voltage_field"].flatMap{number(raw[$0],0,m["voltage_unit"]=="mV" ? 32000:32)};if m["voltage_unit"]=="mV" {voltage=voltage.map{$0/1000}}
+    let soc=m["soc_field"].flatMap{number(raw[$0],0,100)};let warningRaw=m["warning_field"].map{raw[$0]} ?? .null
+    let token:String?;switch warningRaw {case .string(let s):token=s.trimmingCharacters(in:.whitespacesAndNewlines);case .number(let n) where n.isFinite && abs(n)<=9007199254740991 && n.rounded()==n:token=warningRaw.text;default:token=nil}
+    let warning:Bool?=token != nil && token==m["warning_active"] ? true:token != nil && token==m["warning_normal"] ? false:nil
+    let battery:JSON = .object(["mapping_configured":.bool(!m.isEmpty),"voltage_v":optional(voltage),"soc_percent":optional(soc),"low_voltage_warning":warning.map(JSON.bool) ?? .null,"status":.string(warning==true ? "warning":warning==false ? "normal":"unknown"),"source_fields":.object(m.mapValues{.string($0)}),"reason":.string(m.isEmpty ? "unmapped":"explicit_mapping")])
+    let all:Bool?=flags.contains(where:{$0==true}) ? true:flags.allSatisfy({$0==false}) ? false:nil
+    return .object(["schema_version":.number(1),"protocol":.string(protocolName),"tyres":.array(tyres),"tyre_warning":all.map(JSON.bool) ?? .null,"low_voltage_battery":battery])
+  }
+}

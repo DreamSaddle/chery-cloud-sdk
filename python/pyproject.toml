@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chery-vehicle-sdk"
+version = "0.15.2"
+description = "Independent Python client for the verified Chery Android 3.7.4 NTSP flow"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["requests>=2.31", "cryptography>=42"]
+
+[project.optional-dependencies]
+protocol = ["numpy>=1.26,<3", "pillow>=10.4,<14"]
+
+[project.scripts]
+chery-captcha-service = "chery_vehicle_sdk.captcha_service:main"
+chery-sdk = "chery_vehicle_sdk.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+chery_vehicle_sdk = ["protocol_defaults.json", "control_catalog.json", "stsp_defaults.json", "captcha_worker.cjs"]
+
+[project.urls]
+Repository = "https://github.com/q10283245/chery-cloud-sdk"
+Issues = "https://github.com/q10283245/chery-cloud-sdk/issues"

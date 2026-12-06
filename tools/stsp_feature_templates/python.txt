@@ -1,0 +1,47 @@
+"""Generated STSP feature protocol; no network and no implicit actions."""
+import json
+import re
+MANIFEST = json.loads(r'''@@MANIFEST@@''')
+
+def stsp_feature_catalog():
+    return json.loads(json.dumps(MANIFEST))
+
+def _validate(value, field):
+    kind=field['type']
+    if kind=='integer':
+        if type(value) is not int or not field['min']<=value<=field['max'] or ('enum' in field and value not in field['enum']): raise ValueError('Invalid STSP integer')
+    else:
+        if type(value) is not str or not value or len(value.encode())>65536: raise ValueError('Invalid STSP string')
+        if kind=='string' and 'pattern' in field and re.fullmatch(field['pattern'],value) is None: raise ValueError('Invalid STSP string format')
+        if kind=='cycle' and (re.fullmatch(r'0|[1-7](?:-[1-7])*',value) is None or len(set(value.split('-')))!=len(value.split('-'))): raise ValueError('Invalid repeat cycle')
+        if kind.startswith('scene_'):
+            rows=json.loads(value)
+            if type(rows) is not list or len(rows)>32: raise ValueError('Invalid scene array')
+            for row in rows:
+                keys={'type','value'} if kind=='scene_requests' else {'serialNo','changeStatus'}
+                if type(row) is not dict or set(row)!=keys: raise ValueError('Invalid scene fields')
+                for v in row.values():
+                    if kind=='scene_requests':
+                        if type(v) is not int or not -2147483648<=v<=2147483647:raise ValueError('Invalid scene integer')
+                    elif type(v) is not str or not v or len(v.encode())>128:raise ValueError('Invalid scene string')
+
+def stsp_feature_command(feature, params=None):
+    """Build one validated command; explicit submit is a separate operation."""
+    params={} if params is None else params
+    if type(params) is not dict or feature not in MANIFEST['features']: raise ValueError('Unsupported STSP feature')
+    case=next((v for v in MANIFEST['features'][feature] if all(params.get(k)==x for k,x in v.get('match',{}).items())),None)
+    if case is None or set(params)-set(case['fields']) or not set(case['required'])<=set(params):raise ValueError('Invalid STSP feature parameters')
+    for k,v in params.items():_validate(v,case['fields'][k])
+    if feature=='scene_control' and not json.loads(params['requests_json']) and not json.loads(params['changes_json']):raise ValueError('Empty scene intent')
+    def render(node):
+        if isinstance(node,list):return [render(n) for n in node if not isinstance(n,dict) or '$optional' not in n or n['$optional'] in params]
+        if not isinstance(node,dict):return node
+        if '$ref' in node:return params[node['$ref']]
+        if '$map' in node:return node['values'][str(params[node['$map']])]
+        if '$clock' in node:
+            n=sum(params[k] for k in node['$clock'])%1440
+            return f'000000{n//60:02d}{n%60:02d}00'
+        if '$hour' in node:return params[node['$hour']]//60
+        if '$minute' in node:return params[node['$minute']]%60
+        return {k:render(v) for k,v in node.items() if k!='$optional'}
+    return render(case['command'])

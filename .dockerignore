@@ -1,0 +1,10 @@
+.git
+**/.build
+**/build
+**/.gradle
+**/__pycache__
+**/dist
+**/*.egg-info
+.env
+.env.*
+**/*.private.*

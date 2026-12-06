@@ -1,0 +1,5 @@
+<?php
+use CheryVehicleSDK\{VehicleHealth,SdkException};
+function healthSubset(mixed $expected,mixed $actual):void{if(is_array($expected)){check(is_array($actual)||$actual instanceof stdClass,'health structure');$actual=(array)$actual;foreach($expected as $k=>$v){check(array_key_exists($k,$actual),'health missing '.$k);healthSubset($v,$actual[$k]);}}elseif(is_int($expected)||is_float($expected)){check(is_int($actual)||is_float($actual),'health numeric type');check(abs($expected-$actual)<0.00000001,'health number');}else{check($expected===$actual,'health scalar');}}
+$healthVectors=json_decode(file_get_contents(__DIR__.'/vehicle_health_vectors.json'),true,512,JSON_THROW_ON_ERROR);foreach($healthVectors['valid'] as $c){$before=json_encode($c['raw']);healthSubset($c['expected'],VehicleHealth::normalize($c['raw'],$c['protocol'],$c['mapping']));check($before===json_encode($c['raw']),'raw unchanged');}foreach($healthVectors['invalid'] as $c){try{VehicleHealth::normalize($c['raw'],$c['protocol'],$c['mapping']);check(false,'bad health mapping accepted');}catch(SdkException){check(true,'invalid mapping rejected');}}
+echo "PASS: $count checks including vehicle health\n";

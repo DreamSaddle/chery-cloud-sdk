@@ -1,0 +1,34 @@
+services:
+  worker:
+    build:
+      context: ../..
+      dockerfile: services/captcha/worker.Dockerfile
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 256m
+    cpus: 1
+    volumes: [captcha-runtime:/run/captcha]
+    restart: unless-stopped
+  service:
+    build:
+      context: ../..
+      dockerfile: services/captcha/Dockerfile
+    environment:
+      CAPTCHA_SERVICE_TOKEN: ${CAPTCHA_SERVICE_TOKEN:?Set CAPTCHA_SERVICE_TOKEN}
+      CAPTCHA_WORKER_SOCKET: /run/captcha/engine.sock
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 512m
+    cpus: 1
+    tmpfs: [/tmp]
+    ports: [127.0.0.1:6580:6580]
+    volumes: [captcha-runtime:/run/captcha]
+    depends_on: [worker]
+    restart: unless-stopped
+volumes:
+  captcha-runtime:

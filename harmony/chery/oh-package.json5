@@ -1,0 +1,8 @@
+{
+  "name": "@q10283245/chery-vehicle-sdk",
+  "version": "0.15.2",
+  "description": "Independent Chery NTSP cloud client",
+  "main": "Index.ets",
+  "license": "MIT",
+  "dependencies": {}
+}

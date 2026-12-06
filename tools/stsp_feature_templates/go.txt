@@ -1,0 +1,28 @@
+package cherysdk
+
+import("context";"encoding/json";"fmt";"math";"regexp";"strconv";"strings")
+const stspFeaturesJSON = `@@MANIFEST@@`
+func stspFeatureCatalog() map[string]any {var v map[string]any;_ = json.Unmarshal([]byte(stspFeaturesJSON),&v);return v}
+func STSPFeatureCatalog() map[string]any { return stspFeatureCatalog() }
+func stspFeatureInt(v any)(int,error){switch v.(type){case int,int64,float64,json.Number:default:return 0,fmt.Errorf("invalid STSP integer")};n,e:=strconv.ParseFloat(text(v),64);if e!=nil||math.IsNaN(n)||math.IsInf(n,0)||math.Trunc(n)!=n||n < -2147483648||n>2147483647{return 0,fmt.Errorf("invalid STSP integer")};return int(n),nil}
+func stspFeatureValidate(v any,f map[string]any)error{
+ kind:=text(f["type"])
+ if kind=="integer"{n,e:=stspFeatureInt(v);if e!=nil{return e};if float64(n)<f["min"].(float64)||float64(n)>f["max"].(float64){return fmt.Errorf("integer out of range")};if values,ok:=f["enum"].([]any);ok{found:=false;for _,value:=range values{if float64(n)==value{found=true}};if !found{return fmt.Errorf("invalid enum")}};return nil}
+ s,ok:=v.(string);if !ok||len(s)==0||len(s)>65536{return fmt.Errorf("invalid STSP string")}
+ if pattern,ok:=f["pattern"].(string);ok&&!regexp.MustCompile(`\A(?:`+pattern+`)\z`).MatchString(s){return fmt.Errorf("invalid string format")}
+ if kind=="cycle"{if !regexp.MustCompile(`^(0|[1-7](-[1-7])*)$`).MatchString(s){return fmt.Errorf("invalid cycle")};seen:=map[string]bool{};for _,x:=range strings.Split(s,"-"){if seen[x]{return fmt.Errorf("duplicate cycle")};seen[x]=true}}
+ if strings.HasPrefix(kind,"scene_"){var raw any;if json.Unmarshal([]byte(s),&raw)!=nil{return fmt.Errorf("invalid scene JSON")};rows,ok:=raw.([]any);if !ok||len(rows)>32{return fmt.Errorf("invalid scene array")};for _,item:=range rows{row,ok:=item.(map[string]any);if !ok||len(row)!=2{return fmt.Errorf("invalid scene fields")};for k,value:=range row{if kind=="scene_requests"{if k!="type"&&k!="value"{return fmt.Errorf("invalid scene field")};if _,e:=stspFeatureInt(value);e!=nil{return e}}else{if k!="serialNo"&&k!="changeStatus"{return fmt.Errorf("invalid scene field")};s,ok:=value.(string);if !ok||len(s)==0||len(s)>128{return fmt.Errorf("invalid scene string")}}}}}
+ return nil
+}
+// STSPFeatureCommand builds a reviewed command without network access.
+func STSPFeatureCommand(feature string,p map[string]any)(map[string]any,error){
+ cases,ok:=stspFeatureCatalog()["features"].(map[string]any)[feature].([]any);if !ok{return nil,fmt.Errorf("unsupported STSP feature")};var spec map[string]any
+ for _,c:=range cases{candidate:=c.(map[string]any);match:=true;if m,ok:=candidate["match"].(map[string]any);ok{for k,v:=range m{n,e:=stspFeatureInt(p[k]);if e!=nil||float64(n)!=v{match=false}}};if match{spec=candidate;break}}
+ if spec==nil{return nil,fmt.Errorf("invalid feature parameters")};fields:=spec["fields"].(map[string]any);for _,v:=range spec["required"].([]any){if _,ok:=p[v.(string)];!ok{return nil,fmt.Errorf("missing field")}};for k,v:=range p{f,ok:=fields[k].(map[string]any);if !ok{return nil,fmt.Errorf("unsupported parameter")};if e:=stspFeatureValidate(v,f);e!=nil{return nil,e}}
+ if feature=="scene_control"{var a,b []any;json.Unmarshal([]byte(p["requests_json"].(string)),&a);json.Unmarshal([]byte(p["changes_json"].(string)),&b);if len(a)+len(b)==0{return nil,fmt.Errorf("empty scene intent")}}
+ var render func(any)any;render=func(node any)any{switch n:=node.(type){case []any:out:=[]any{};for _,v:=range n{if d,ok:=v.(map[string]any);ok{if key,ok:=d["$optional"].(string);ok{if _,ok:=p[key];!ok{continue}}};out=append(out,render(v))};return out
+ case map[string]any:if k,ok:=n["$ref"].(string);ok{return p[k]};if k,ok:=n["$map"].(string);ok{value,_:=stspFeatureInt(p[k]);return n["values"].(map[string]any)[strconv.Itoa(value)]};if keys,ok:=n["$clock"].([]any);ok{minute:=0;for _,k:=range keys{v,_:=stspFeatureInt(p[k.(string)]);minute+=v};minute%=1440;return fmt.Sprintf("000000%02d%02d00",minute/60,minute%60)};if k,ok:=n["$hour"].(string);ok{v,_:=stspFeatureInt(p[k]);return v/60};if k,ok:=n["$minute"].(string);ok{v,_:=stspFeatureInt(p[k]);return v%60};out:=map[string]any{};for k,v:=range n{if k!="$optional"{out[k]=render(v)}};return out
+ default:return node}}
+ return render(spec["command"]).(map[string]any),nil
+}
+func(c *Client)SubmitSTSPFeature(ctx context.Context,vin,feature string,params map[string]any,modelCode,pcode string)(Ticket,error){command,e:=STSPFeatureCommand(feature,params);if e!=nil{return Ticket{},e};return c.SubmitSTSPExperimental(ctx,vin,command,modelCode,pcode)}

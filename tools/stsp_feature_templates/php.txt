@@ -1,0 +1,42 @@
+<?php
+declare(strict_types=1);
+namespace CheryVehicleSDK;
+/** Pure builder for the reviewed STSP feature manifest. */
+final class STSPFeatures {
+    private const MANIFEST = <<<'JSON'
+@@MANIFEST@@
+JSON;
+    public static function catalog():array {return json_decode(self::MANIFEST,true,512,JSON_THROW_ON_ERROR);}
+    private static function validate(mixed $v,array $f):void {
+        $kind=$f['type'];
+        if($kind==='integer'){if(!is_int($v)||$v<$f['min']||$v>$f['max']||(isset($f['enum'])&&!in_array($v,$f['enum'],true))){throw new SdkException('Invalid STSP integer');}}
+        else {
+            if(!is_string($v)||$v===''||strlen($v)>65536){throw new SdkException('Invalid STSP string');}
+            if(isset($f['pattern'])&&!preg_match('~\A(?:'.$f['pattern'].')\z~',$v)){throw new SdkException('Invalid string format');}
+            if($kind==='cycle'&&(!preg_match('/^(0|[1-7](-[1-7])*)$/D',$v)||count(array_unique(explode('-',$v)))!==count(explode('-',$v)))){throw new SdkException('Invalid cycle');}
+            if(str_starts_with($kind,'scene_')){
+                try{$rows=json_decode($v,false,512,JSON_THROW_ON_ERROR);}catch(\Throwable){throw new SdkException('Invalid scene JSON');}
+                if(!is_array($rows)||count($rows)>32){throw new SdkException('Invalid scene array');}
+                foreach($rows as $row){if(!$row instanceof \stdClass){throw new SdkException('Invalid scene record');}$row=(array)$row;$keys=$kind==='scene_requests'?['type','value']:['serialNo','changeStatus'];if(count($row)!==2||array_diff(array_keys($row),$keys)){throw new SdkException('Invalid scene fields');}foreach($row as $value){if($kind==='scene_requests'){if(!is_int($value)||$value<-2147483648||$value>2147483647){throw new SdkException('Invalid scene integer');}}elseif(!is_string($value)||$value===''||strlen($value)>128){throw new SdkException('Invalid scene string');}}}
+            }
+        }
+    }
+    public static function command(string $feature,array $params=[]):array {
+        $cases=self::catalog()['features'][$feature]??null;if($cases===null){throw new SdkException('Unsupported STSP feature');}$spec=null;
+        foreach($cases as $case){$match=true;foreach($case['match']??[] as $k=>$v){if(($params[$k]??null)!==$v){$match=false;}}if($match){$spec=$case;break;}}
+        if($spec===null||array_diff(array_keys($params),array_keys($spec['fields']))||array_diff($spec['required'],array_keys($params))){throw new SdkException('Invalid feature parameters');}
+        foreach($params as $k=>$v){self::validate($v,$spec['fields'][$k]);}
+        if($feature==='scene_control'&&!json_decode($params['requests_json'],true)&&!json_decode($params['changes_json'],true)){throw new SdkException('Empty scene intent');}
+        $render=function(mixed $node)use(&$render,$params):mixed{
+            if(!is_array($node)){return $node;}
+            if(array_is_list($node)){$out=[];foreach($node as $n){if(is_array($n)&&isset($n['$optional'])&&!array_key_exists($n['$optional'],$params)){continue;}$out[]=$render($n);}return $out;}
+            if(isset($node['$ref'])){return $params[$node['$ref']];}
+            if(isset($node['$map'])){return $node['values'][(string)$params[$node['$map']]];}
+            if(isset($node['$clock'])){$minute=0;foreach($node['$clock'] as $k){$minute+=$params[$k];}$minute%=1440;return sprintf('000000%02d%02d00',intdiv($minute,60),$minute%60);}
+            if(isset($node['$hour'])){return intdiv($params[$node['$hour']],60);}
+            if(isset($node['$minute'])){return $params[$node['$minute']]%60;}
+            $out=[];foreach($node as $k=>$v){if($k!=='$optional'){$out[$k]=$render($v);}}return $out;
+        };
+        return $render($spec['command']);
+    }
+}

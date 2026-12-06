@@ -1,0 +1,35 @@
+package io.github.cheryvehiclesdk
+import org.json.JSONObject
+import org.json.JSONArray
+
+/** Pure validated builders for the reviewed STSP manifest. */
+object STSPFeatures {
+    private val manifest:JSONObject get()=JSONObject("""@@MANIFEST@@""")
+    fun catalog():JSONObject=manifest
+    private fun integer(v:Any?):Long {require(v is Number && v.toDouble().isFinite() && v.toDouble()%1.0==0.0 && v.toDouble() in -2147483648.0..2147483647.0);return v.toLong()}
+    private fun validate(v:Any?,f:JSONObject){
+        val kind=f.getString("type")
+        if(kind=="integer"){val n=integer(v);require(n>=f.getLong("min")&&n<=f.getLong("max"));f.optJSONArray("enum")?.let{require((0 until it.length()).any{i->it.getLong(i)==n})}}
+        else {require(v is String && v.isNotEmpty() && v.toByteArray(Charsets.UTF_8).size<=65536)
+            if(f.has("pattern"))require(Regex(f.getString("pattern")).matches(v))
+            if(kind=="cycle"){require(Regex("0|[1-7](-[1-7])*").matches(v));require(v.split('-').distinct().size==v.split('-').size)}
+            if(kind.startsWith("scene_")){val rows=JSONArray(v);require(rows.length()<=32);for(i in 0 until rows.length()){val row=rows.getJSONObject(i);val keys=if(kind=="scene_requests")setOf("type","value")else setOf("serialNo","changeStatus");require(row.keys().asSequence().toSet()==keys);for(k in keys){val value=row.get(k);if(kind=="scene_requests")integer(value) else require(value is String && value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size<=128)}}}
+        }
+    }
+    fun command(feature:String,params:JSONObject=JSONObject()):JSONObject {
+        val cases=manifest.getJSONObject("features").optJSONArray(feature) ?: throw CheryException("unsupported")
+        val spec=(0 until cases.length()).map{cases.getJSONObject(it)}.firstOrNull{candidate->val match=candidate.optJSONObject("match");match==null||match.keys().asSequence().all{k->params.opt(k) is Number && integer(params.opt(k))==match.getLong(k)}} ?: throw CheryException("invalidInput")
+        val fields=spec.getJSONObject("fields");require(params.keys().asSequence().all{fields.has(it)});val required=spec.getJSONArray("required");for(i in 0 until required.length())require(params.has(required.getString(i)));for(k in params.keys())validate(params.opt(k),fields.getJSONObject(k))
+        if(feature=="scene_control")require(JSONArray(params.getString("requests_json")).length()+JSONArray(params.getString("changes_json")).length()>0)
+        fun render(node:Any?):Any {if(node is JSONArray){val out=JSONArray();for(i in 0 until node.length()){val n=node.get(i);if(n is JSONObject&&n.has("\$optional")&&!params.has(n.getString("\$optional")))continue;out.put(render(n))};return out}
+            if(node !is JSONObject)return node?:JSONObject.NULL
+            if(node.has("\$ref"))return params.get(node.getString("\$ref"))
+            if(node.has("\$map"))return node.getJSONObject("values").get(integer(params.get(node.getString("\$map"))).toString())
+            if(node.has("\$clock")){val keys=node.getJSONArray("\$clock");var minute=0L;for(i in 0 until keys.length())minute+=integer(params.get(keys.getString(i)));minute%=1440;return String.format(java.util.Locale.ROOT,"000000%02d%02d00",minute/60,minute%60)}
+            if(node.has("\$hour"))return integer(params.get(node.getString("\$hour")))/60
+            if(node.has("\$minute"))return integer(params.get(node.getString("\$minute")))%60
+            val out=JSONObject();for(k in node.keys())if(k!="\$optional")out.put(k,render(node.get(k)));return out
+        }
+        return render(spec.getJSONObject("command")) as JSONObject
+    }
+}

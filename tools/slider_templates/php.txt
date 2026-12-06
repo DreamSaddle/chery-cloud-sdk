@@ -1,0 +1,35 @@
+<?php
+declare(strict_types=1);
+namespace CheryVehicleSDK;
+/** A human-verification UI session, not a CAPTCHA solver or server-side validity assertion. */
+final class SliderSession {
+ public const PAGE_URL='@@PAGE_URL@@';public const APPKEY='@@APPKEY@@';public const SCENE='@@SCENE@@';
+ private const LIGHTWEIGHT_HTML=@@HTML_LITERAL@@;
+ private ?string $lightSource=null;private ?string $lightNonce=null;
+ private string $current='pending';private ?array $proof=null;private float $deadline;private string $id;private \Closure $clock;
+ public function __construct(private string $phone,?\Closure $clock=null){if(!preg_match('/^[0-9]{11}$/D',$phone)){throw new SdkException('Invalid phone');}$this->clock=$clock??static fn()=>hrtime(true)/1e9;$this->deadline=($this->clock)()+@@TTL@@;$this->id=bin2hex(random_bytes(24));}
+ public function status():string{if(in_array($this->current,['pending','verified'],true)&&($this->clock)()>=$this->deadline){$this->current='expired';$this->proof=null;}return $this->current;}
+ public function __debugInfo():array{return ['status'=>$this->status()];}
+ public function descriptor():array{return ['id'=>$this->id,'url'=>self::PAGE_URL.'?appkey='.self::APPKEY.'&scene='.self::SCENE,'bridge_name'=>'spBridge','status'=>$this->status()];}
+ public function cancel():void{if(in_array($this->status(),['pending','verified'],true)){$this->current='cancelled';$this->proof=null;}}
+ public function prepareLightweight(string $sourceURL):array{
+  if($this->status()!=='pending'||$this->lightSource!==null){throw new SdkException('Create a fresh slider session');}
+  $native=['chery-captcha://local/slider.html','https://appassets.androidplatform.net/assets/chery_slider.html','resource://rawfile/chery_slider.html'];
+  $loop=preg_match('~^http://127\.0\.0\.1:[1-9][0-9]{0,4}/chery_slider\.html$~D',$sourceURL)&&parse_url($sourceURL,PHP_URL_PORT)!==false;
+  if(!in_array($sourceURL,$native,true)&&!$loop){throw new SdkException('Invalid local page source');}
+  $nonce=bin2hex(random_bytes(32));$this->lightSource=$sourceURL;$this->lightNonce=$nonce;
+  $script='if(window.top===window&&location.href==='.json_encode($sourceURL).'){window.__CHERY_SLIDER_NONCE__='.json_encode($nonce).';}';
+  $html=preg_replace('/__SDK_SLIDER_NONCE__/', $nonce,self::LIGHTWEIGHT_HTML,1);
+  return ['html'=>$html,'source_url'=>$sourceURL,'bootstrap_script'=>$script];
+ }
+ public function acceptMessage(string $message,string $sourceURL):string{
+  if($this->status()!=='pending'){throw new SdkException('Slider is not pending');}$u=parse_url($sourceURL);if(($this->lightSource!==null ? $sourceURL!==$this->lightSource : (!$u||($u['scheme']??'')!=='https'||strtolower($u['host']??'')!=='hybrid-sapp.chery.cn'||(isset($u['port'])&&$u['port']!==443)||isset($u['user'])||isset($u['pass'])||($u['path']??'')!=='/pages/switch/indexTX'))||strlen($message)>@@MAX_BYTES@@){throw new SdkException('Invalid slider message source');}
+  try{$root=json_decode($message,false,512,JSON_THROW_ON_ERROR);}catch(\Throwable){throw new SdkException('Invalid slider message');}if(!$root instanceof \stdClass){throw new SdkException('Invalid slider envelope');}$method=$root->method??null;if($this->lightSource!==null){if(!is_string($root->bridge_nonce??null)||!hash_equals($this->lightNonce,$root->bridge_nonce)){throw new SdkException('Invalid bridge nonce');}if($method==='sliderError'){$this->cancel();throw new SdkException('Verification component failed');}}if($method==='dismiss'){$this->cancel();return 'cancelled';}if($method!=='sliderCaptcha'){return 'ignored';}
+  if(!(($root->data??null) instanceof \stdClass)){throw new SdkException('Invalid slider result');}$p=(array)$root->data;if((!is_int($p['platform']??null)&&!is_float($p['platform']??null))||$p['platform']!=4){throw new SdkException('Invalid slider platform');}
+  foreach(['ticket'=>16384,'randstr'=>1024] as $k=>$limit){$v=$p[$k]??null;if(!is_string($v)||$v===''||strlen($v)>$limit||preg_match('/[\x00-\x20\x7f]/',$v)){throw new SdkException('Invalid slider proof');}}
+  if(str_starts_with($p['ticket'],'terror_')||str_starts_with($p['ticket'],'trerror_')){throw new SdkException('Slider failed to load');}foreach(['ret','errorCode'] as $k){if(array_key_exists($k,$p)&&((!is_int($p[$k])&&!is_float($p[$k]))||$p[$k]!=0)){throw new SdkException('Slider did not complete');}}
+  foreach(['appkey'=>self::APPKEY,'scene'=>self::SCENE] as $k=>$v){if(array_key_exists($k,$p)&&$p[$k]!==$v){throw new SdkException('Slider context mismatch');}$p[$k]=$v;}
+  if(strlen(json_encode($p,JSON_THROW_ON_ERROR))>@@MAX_BYTES@@){throw new SdkException('Slider result too large');}$this->proof=$p;$this->current='verified';return 'verified';
+ }
+ public function consume(string $phone):array{if($phone!==$this->phone||$this->status()!=='verified'||$this->proof===null){throw new SdkException('Slider result unavailable for this request');}$p=$this->proof;$this->proof=null;$this->current='consumed';return $p;}
+}

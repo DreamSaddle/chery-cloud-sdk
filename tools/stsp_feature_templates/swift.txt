@@ -1,0 +1,53 @@
+import Foundation
+
+/// STSP feature builder; validates parameters before any client/network operation.
+public enum STSPFeatures {
+  static let manifest = try! JSON.parse(#"""
+@@MANIFEST@@
+"""#)
+  public static var catalog:JSON {manifest}
+  static func validate(_ value:JSON,_ field:JSON) throws {
+    let kind=field["type"].text
+    if kind=="integer" {
+      guard case .number(let n)=value,n.isFinite,n.rounded()==n,n>=Double(field["min"].text)!,n<=Double(field["max"].text)!,field["enum"] == .null || field["enum"].array!.contains(value) else {throw CheryError.invalidInput}
+    } else {
+      guard case .string(let text)=value,!text.isEmpty,text.utf8.count<=65536 else {throw CheryError.invalidInput}
+      if field["pattern"] != .null {let pattern=field["pattern"].text;guard text.range(of:pattern,options:.regularExpression)==text.startIndex..<text.endIndex else {throw CheryError.invalidInput}}
+      if kind=="cycle" {let parts=text.split(separator:"-",omittingEmptySubsequences:false);guard text=="0" || parts.allSatisfy({Int($0).map{(1...7).contains($0)} == true && $0.count==1}),Set(parts).count==parts.count else {throw CheryError.invalidInput}}
+      if kind.hasPrefix("scene_") {
+        let parsed=try JSON.parse(text);guard let rows=parsed.array,rows.count<=32 else {throw CheryError.invalidInput}
+        for row in rows {
+          guard let values=row.object,Set(values.keys)==(kind=="scene_requests" ? ["type","value"]:["serialNo","changeStatus"]) else {throw CheryError.invalidInput}
+          for v in values.values {
+            if kind=="scene_requests" {guard case .number(let n)=v,n.isFinite,n.rounded()==n,(-2147483648...2147483647).contains(n) else {throw CheryError.invalidInput}}
+            else {guard case .string(let t)=v,!t.isEmpty,t.utf8.count<=128 else {throw CheryError.invalidInput}}
+          }
+        }
+      }
+    }
+  }
+  public static func command(_ feature:String,parameters:[String:JSON]=[:]) throws -> JSON {
+    let p=parameters
+    guard let cases=manifest["features"][feature].array else {throw CheryError.unsupported}
+    guard let spec=cases.first(where:{($0["match"].object ?? [:]).allSatisfy{p[$0.key]==$0.value}}),Set(p.keys).isSubset(of:Set(spec["fields"].object!.keys)),spec["required"].array!.allSatisfy({p[$0.text] != nil}) else {throw CheryError.invalidInput}
+    for (key,value) in p {try validate(value,spec["fields"][key])}
+    if feature=="scene_control" {let a=try JSON.parse(p["requests_json"]!.text);let b=try JSON.parse(p["changes_json"]!.text);guard !a.array!.isEmpty || !b.array!.isEmpty else {throw CheryError.invalidInput}}
+    func render(_ n:JSON) throws -> JSON {
+      if let a=n.array {return .array(try a.filter{$0["$optional"] == .null || p[$0["$optional"].text] != nil}.map{try render($0)})}
+      guard let object=n.object else {return n}
+      if n["$ref"] != .null {return p[n["$ref"].text]!}
+      if n["$map"] != .null {return n["values"][p[n["$map"].text]!.text]}
+      if let keys=n["$clock"].array {let minute=keys.reduce(0){$0+Int(p[$1.text]!.text)!}%1440;return .string(String(format:"000000%02d%02d00",minute/60,minute%60))}
+      if n["$hour"] != .null {return .number(Double(Int(p[n["$hour"].text]!.text)!/60))}
+      if n["$minute"] != .null {return .number(Double(Int(p[n["$minute"].text]!.text)!%60))}
+      var out:[String:JSON]=[:];for (k,v) in object where k != "$optional" {out[k]=try render(v)};return .object(out)
+    }
+    return try render(spec["command"])
+  }
+}
+public extension CheryClient {
+  func submitSTSPFeature(vin:String,feature:String,parameters:[String:JSON]=[:],modelCode:String="KX65EV",pcode:String="") async throws -> CommandTicket {
+    let command=try STSPFeatures.command(feature,parameters:parameters)
+    return try await submitSTSPCommand(vin:vin,command:command,modelCode:modelCode,pcode:pcode)
+  }
+}

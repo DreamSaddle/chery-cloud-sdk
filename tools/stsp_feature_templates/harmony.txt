@@ -1,0 +1,37 @@
+import { util } from '@kit.ArkTS';
+import { JsonObject, CheryError } from './Protocol';
+
+/** Pure feature builders; no platform crypto or networking. */
+export class STSPFeatures {
+  private static manifest:JsonObject=JSON.parse(@@QUOTED@@) as JsonObject;
+  static catalog():JsonObject {return JSON.parse(JSON.stringify(STSPFeatures.manifest)) as JsonObject;}
+  private static record(value:Object|null|undefined):JsonObject {if(!value||typeof value!=='object'||Array.isArray(value)){throw new CheryError('invalidInput');}return value as JsonObject;}
+  private static integer(value:Object|null|undefined):number {if(typeof value!=='number'||!Number.isInteger(value)||value < -2147483648 || value>2147483647){throw new CheryError('invalidInput');}return value;}
+  private static validate(value:Object|null|undefined,field:JsonObject):void {
+    const kind=field['type'] as string;
+    if(kind==='integer'){const n=STSPFeatures.integer(value);if(n<(field['min'] as number)||n>(field['max'] as number)||(Array.isArray(field['enum'])&&!(field['enum'] as number[]).includes(n))){throw new CheryError('invalidInput');}}
+    else {if(typeof value!=='string'||!value.length||new util.TextEncoder().encodeInto(value).length>65536){throw new CheryError('invalidInput');}
+      if(typeof field['pattern']==='string'&&(value.trim()!==value||!new RegExp('^(?:'+field['pattern']+')$').test(value))){throw new CheryError('invalidInput');}
+      if(kind==='cycle'){const parts=value.split('-');if(!/^(0|[1-7](-[1-7])*)$/.test(value)||value.trim()!==value||parts.some((v:string,i:number)=>parts.indexOf(v)!==i)){throw new CheryError('invalidInput');}}
+      if(kind.startsWith('scene_')){const rows=JSON.parse(value) as Object[];if(!Array.isArray(rows)||rows.length>32){throw new CheryError('invalidInput');}rows.forEach((item:Object)=>{const row=STSPFeatures.record(item);const keys=kind==='scene_requests'?['type','value']:['serialNo','changeStatus'];if(Object.keys(row).length!==2||Object.keys(row).some((k:string)=>!keys.includes(k))){throw new CheryError('invalidInput');}keys.forEach((k:string)=>{const v=row[k];if(kind==='scene_requests'){STSPFeatures.integer(v);}else if(typeof v!=='string'||!v.length||new util.TextEncoder().encodeInto(v).length>128){throw new CheryError('invalidInput');}});});}
+    }
+  }
+  static command(feature:string,params:JsonObject={}):JsonObject {
+    const features=STSPFeatures.record(STSPFeatures.manifest['features']);const cases=features[feature];if(!Array.isArray(cases)){throw new CheryError('unsupported');}
+    let spec:JsonObject|null=null;(cases as Object[]).some((item:Object)=>{const candidate=STSPFeatures.record(item);const match=candidate['match']?STSPFeatures.record(candidate['match']):{} as JsonObject;if(Object.keys(match).every((k:string)=>params[k]===match[k])){spec=candidate;return true;}return false;});
+    if(spec===null){throw new CheryError('invalidInput');}const chosen=spec as JsonObject;const fields=STSPFeatures.record(chosen['fields']);const required=chosen['required'] as string[];
+    if(Object.keys(params).some((k:string)=>fields[k]===undefined)||required.some((k:string)=>params[k]===undefined)){throw new CheryError('invalidInput');}Object.keys(params).forEach((k:string)=>STSPFeatures.validate(params[k],STSPFeatures.record(fields[k])));
+    if(feature==='scene_control'){const a=JSON.parse(params['requests_json'] as string) as Object[];const b=JSON.parse(params['changes_json'] as string) as Object[];if(a.length+b.length===0){throw new CheryError('invalidInput');}}
+    return STSPFeatures.record(STSPFeatures.render(chosen['command'],params));
+  }
+  private static render(node:Object|null|undefined,p:JsonObject):Object|null {
+    if(Array.isArray(node)){return (node as Object[]).filter((item:Object)=>{if(item&&typeof item==='object'&&!Array.isArray(item)){const row=item as JsonObject;return row['$optional']===undefined||p[row['$optional'] as string]!==undefined;}return true;}).map((item:Object)=>STSPFeatures.render(item,p));}
+    if(node===null||node===undefined||typeof node!=='object'){return node??null;}const n=node as JsonObject;
+    if(typeof n['$ref']==='string'){return p[n['$ref'] as string]??null;}
+    if(typeof n['$map']==='string'){return STSPFeatures.record(n['values'])[String(p[n['$map'] as string])]??null;}
+    if(Array.isArray(n['$clock'])){const keys=n['$clock'] as string[];const minute=keys.reduce((sum:number,k:string)=>sum+STSPFeatures.integer(p[k]),0)%1440;const hour=String(Math.floor(minute/60)).padStart(2,'0');return '000000'+hour+String(minute%60).padStart(2,'0')+'00';}
+    if(typeof n['$hour']==='string'){return Math.floor(STSPFeatures.integer(p[n['$hour'] as string])/60);}
+    if(typeof n['$minute']==='string'){return STSPFeatures.integer(p[n['$minute'] as string])%60;}
+    const out:JsonObject={};Object.keys(n).forEach((k:string)=>{if(k!=='$optional'){out[k]=STSPFeatures.render(n[k],p);}});return out;
+  }
+}
