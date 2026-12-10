@@ -1,60 +1,128 @@
-# 捷途 STSP 查询适配
+# 捷途云端 SDK
 
-本次参考提供的 `StspClient.java` 与 `Crypto.java`。提供者已确认该 Java 实现实际取得车辆状态；SDK 移植完成离线验证，尚未使用新登录态独立联网验收。从 v0.16.0 起，Python、Go、PHP、Swift、Kotlin 与 ArkTS 六端同步提供这组查询接口。
+v0.17.0 在六端补齐所提供 `StspClient.java`、`Crypto.java` 中的账号与云端车控流程。此前 v0.16.0 已提供查询。Java 来源报告成功取得车况；本版移植经过合成测试与库构建，尚未独立验收捷途实车控制。
 
-## 配置与签名
+## 使用流程
 
-Java 与原有 STSP 基础算法相同：明文 JSON 参与签名，之后替换为加密 body；签名为 SHA256 原始摘要 → Base64 → 大写；AES 会话钥匙来自 MD5 小写十六进制字符串第8–23字符的 ASCII 字节。
+1. 宿主生成并稳定保存自己的设备 ID，传给 `JetourAccountClient`。不要使用示例固定 UUID，也不要每次请求重新生成。
+2. 显式密码登录；或先发一条短信，用户输入验证码后短信登录。若服务端要求人工验证，传入用户完成验证所得的 `slideVerifyParam`，不会自动解题或绕过验证。
+3. 登录返回会话：`version: 1`、`provider: "jetour"`、`device_id`、`access_token`、`sdk_token`。由宿主加密保存，不要记录到日志。密码、验证码与派生 AES 材料不包含在会话里。
+4. 从会话构造 STSP 客户端；也可继续传入已有 SDK token 与相同设备 ID。App 业务 access token 不能替代 SDK token。
+5. 首次查询建立 SDK 会话，合并 `bindDtos`、`grantDtos`。同组重复 VIN 报错；两组同车优先保留绑定行，仅合并来源标记。来源标记不代表某个控制已获授权。
+6. 选择当前账号列表内的车辆，读取状态、权限和场景；按本车配置提交控制，再用返回票据查询原回执。
 
-默认直接读取现有 `stsp_defaults.json`。新增客户端独立使用捷途 `tenantId / channelCode / channel_code / X-BIZ-BRAND`，不改原奇瑞客户端或配置里的 `brand`。
+构造与会话恢复本身不联网。token 或设备 ID 更新后清除旧派生会话。Java 未提供独立刷新令牌接口，过期后由宿主重新登录，不猜测刷新路径。
 
-本兼容配置遵循新 Java 的纯路径 `apiCode`。历史官方 iOS 抓包的另一套 AppId 和带主机端口的签名路径不定义本配置；不据此声称恢复了官方 iOS 私有参数，也不要求两者逐字一致才接入已实测 Java 配置。
+## 六端 API
 
-原始 `Crypto.java` 已编译执行 ASCII、中文、嵌套 JSON 三组签名、密钥派生、AES加密与解密，共12项跨语言比较，一致。合成数据为 `protocol/jetour_stsp_vectors.json`，不含真实账号或车辆资料。
-
-## 六端入口
-
-| 平台 | 客户端 | SDK会话 | 只读方法 |
+| 平台 | 账号客户端 | 会话构造 STSP 客户端 | 查询 |
 |---|---|---|---|
-| Python | `JetourSTSPClient` | `sdk_auth()` | `vehicles()` / `state(vin)` / `permissions(vin)` |
-| Go | `NewJetourSTSPClient` | `Authenticate(ctx)` | `Vehicles(ctx)` / `State(ctx,vin)` / `Permissions(ctx,vin)` |
-| PHP | `JetourStspClient` | `authenticate()` | `vehicles()` / `state($vin)` / `permissions($vin)` |
-| Swift | `JetourSTSPClient` | `sdkAuth()` | `vehicles()` / `state(vin:)` / `permissions(vin:)` |
-| Kotlin | `JetourSTSPClient` | `sdkAuth()` | `vehicles()` / `state(vin)` / `permissions(vin)` |
-| Harmony | `JetourSTSPClient` | `authenticate()` | `vehicles()` / `state(vin)` / `permissions(vin)` |
+| Python | `JetourAccountClient`：`send_sms` / `login` / `login_sms` | `jetour_client_from_session(session, ...)` | `sdk_auth` / `vehicles` / `state` / `permissions` / `scenes` |
+| Go | `NewJetourAccountClient`：`SendSMS` / `Login` / `LoginSMS` | `NewJetourSTSPFromSession(session, options)` | `Authenticate` / `Vehicles` / `State` / `Permissions` / `Scenes` |
+| PHP | `JetourAccountClient`：`sendSms` / `login` / `loginSms` | `JetourStspClient::fromSession` | `authenticate` / `vehicles` / `state` / `permissions` / `scenes` |
+| Swift | `JetourAccountClient`：`sendSMS` / `login` / `loginSMS` | `JetourSTSPClient.fromSession` | `sdkAuth` / `vehicles` / `state` / `permissions` / `scenes` |
+| Kotlin | `JetourAccountClient`：`sendSMS` / `login` / `loginSMS` | `JetourSTSPClient.fromSession(config, session)` | `sdkAuth` / `vehicles` / `state` / `permissions` / `scenes` |
+| ArkTS | `JetourAccountClient`：`sendSMS` / `login` / `loginSMS` | `JetourSTSPClient.fromSession(config, session)` | `authenticate` / `vehicles` / `state` / `permissions` / `scenes` |
 
-输入为已有捷途 **SDK token** 与应用稳定保存的设备ID；App业务 `accessToken` 不能替代 SDK token。构造不联网，首次读取先建 SDKauth 会话。SDKauth对外只返回用户ID，不返回AES材料。token或设备ID变化时调用 `updateCredentials / update_credentials` 清除旧会话。
+六端都提供 `submit_control / SubmitControl / submitControl`、`submit_feature / SubmitFeature / submitFeature`、`submit_command / SubmitCommand / submitCommand`，分别接收通用操作、扩展功能名和结构化 STSP 命令；随后使用 `command_result / CommandResult / commandResult` 或 `wait_for_command / WaitForCommand / waitForCommand`。
 
-Kotlin使用 `JetourSTSPClient.bundled(context,sdkToken,deviceId)` 或传入 `Config`，从 Android assets读取配置。Swift默认读取Package资源。Go/PHP默认读取各包配置；鸿蒙传入已有 `Config.stsp / StspConfig`。所有端支持注入测试传输层；传输层不得盲重试POST。
+## 控制与结果
+
+- **必须显式提供本车 `modelCode`**，从车辆记录或功能配置中确认；缺失时不套用奇瑞 `KX65EV`。`pcode` 只接收用户已有车控凭证，默认空，不猜测密码。
+- 通用构造器覆盖门锁、发动机、空调、寻车、车窗、天窗、尾门、座椅加热/通风、方向盘加热及充电等现有映射；扩展构造器沿用 [STSP 功能清单](stsp-features.md)。这是参数映射，车型是否支持须核对权限和实车反馈。
+- `submit*` 每次只提交一次，返回 `platform=2`、`action="jetour:..."`、`seq=sendId` 的票据。`accepted=true` 只表示接口已受理。
+- 可选 `beforeSubmit` 回调在本地加密准备完成后、控制 POST 前执行，用于宿主保存未决操作；回调抛错则不发控制请求。回调只做本地记录，不重入同一客户端。
+- 回执须匹配当前账号车辆、VIN 和原 `sendId`。`CMD_PROCESSING` 为等待；`CMD_SUCCEED` / `CMD_START_SUCCEED` 为服务端成功；其他明确状态为失败并保留 `failedReason`。
+- 断网、响应损坏或缺失 `sendId` 会返回带未确认票据的异常。无 `sendId` 时不能查回执，应核对车况或实车；不因未收到回执自动重发控制，也不自动发送相反动作。
+- 等待超时不代表车辆执行失败。Python / PHP / Swift 用秒，Go 用 `time.Duration`，Kotlin / ArkTS 用毫秒。等待检查截止时间；车辆权限复核和每次请求另受传输超时限制。
+
+## Python 完整示例
 
 ```python
-from chery_vehicle_sdk import JetourSTSPClient
+from chery_vehicle_sdk import JetourAccountClient, jetour_client_from_session
 
-# 三个变量来自宿主自己的登录、设备存储和用户选车。
-with JetourSTSPClient(sdk_token=sdk_token, device_id=stable_device_id) as client:
-    vehicles = client.vehicles()
-    state = client.state(selected_vin)
-    functions = client.permissions(selected_vin)
-    print({"lock": state["doorLock"], "soc": state.get("electricitySurplus")})
+account = JetourAccountClient(device_id=stable_device_id)
+account.send_sms(phone)  # 用户明确发起；需要时传 slide_verify_param
+session = account.login_sms(phone, code_from_user)
+# 或 session = account.login(phone, password_from_user)
+client = jetour_client_from_session(session)
+cars = client.vehicles()
+car = cars[0]  # 正式应用应由用户选择
+vin = car['vin']
+state = client.state(vin)
+permissions = client.permissions(vin)
+scenes = client.scenes(vin)
+# 控制代码只在用户执行这次操作时调用。
+ticket = client.submit_control(vin, 'lock', {'lockType': '0'},
+                               model_code=verified_model_code)
+receipt = client.wait_for_command(ticket)
 ```
 
-固定路由：SDK会话 `/app-vehicle/v1/appKey/sdkAuth`，车辆列表 `/app-btkey/v1/btKey/queryBindList`，车况 `/app-vehicle/v2/appVehicle/queryVehStatusEV`，功能清单 `/app-vehicle/v1/appVehicle/getVehFuns`。
+## 其他五端示例
 
-列表路径名称含 `btKey`，这里只读车辆记录，不签发、注册、领取、配对或使用蓝牙钥匙。本轮不新增短信、账号登录、远程控制或回执轮询；登录模块先取得 SDK token 后再传入。没有使用演示UUID或固定 `jetour-demo` 设备身份。
+片段承接宿主变量：`deviceId`、`phone`、`code`、本车 `vin/modelCode`；`config` 是已加载的 STSP 配置。
 
-## 绑定与状态语义
+```go
+account, err := cherysdk.NewJetourAccountClient(deviceId, cherysdk.JetourAccountOptions{})
+if err != nil { return err }
+session, err := account.LoginSMS(ctx, phone, code)
+if err != nil { return err }
+client, err := cherysdk.NewJetourSTSPFromSession(session, cherysdk.JetourSTSPOptions{})
+if err != nil { return err }
+ticket, err := client.SubmitControl(ctx, vin, "lock", map[string]any{"lockType":"0"}, modelCode, "", nil)
+if err != nil { return err }
+receipt, err := client.WaitForCommand(ctx, ticket, 50*time.Second, 3*time.Second)
+```
 
-- 车辆列表合并 `bindDtos`、`grantDtos`，结果附 `jetourListSources=["bound","granted"]` 等来源标记；来源不表示具体操作权限。
-- 同一分组重复VIN报格式错误。跨分组重复VIN保留绑定整行，只加来源，不从分享记录补角色、昵称或权限。
-- 每次车况/功能查询先读取当前账号原生列表，核对VIN后才请求。空列表或缺少该车时拒绝，不提供强制VIN回退。
-- 返回数据有userId时核对当前SDK用户；车况必须同VIN。响应apiCode只允许精确路径或固定已知网关前缀加该路径。
-- 锁态用严格布尔 `lockParameter`：true→标准 `doorLock="0"` 上锁，false→`"1"` 解锁，其它/缺失→`0xFFFF`。`unlockStatus`未核实，不覆盖锁态。
-- 四门 `lfbfDoor/rhbfDoor/lrbfDoor/rrbfDoor` 映射前左/前右/后左/后右字段；已知0/1保留，陌生/缺失值未知，布尔不冒充整数。
-- 尾门已知1开、2关，标准化1开、0关，保留存在的原始 `stspRawTrunkDoor`。
-- SOC、电续航和坐标仅按明确字段加别名；null仍为null，不从电压推算百分比、不猜油耗单位。读取成功仍可能是历史上报快照。
+```php
+$account = new CheryVehicleSDK\JetourAccountClient($deviceId);
+$session = $account->loginSms($phone, $code);
+$client = CheryVehicleSDK\JetourStspClient::fromSession($session);
+$ticket = $client->submitControl($vin, 'lock', ['lockType'=>'0'], $modelCode);
+$receipt = $client->waitForCommand($ticket);
+```
 
-## 验证与错误边界
+```swift
+let account = try JetourAccountClient(deviceId: deviceId)
+let session = try await account.loginSMS(phone: phone, code: code)
+let client = try JetourSTSPClient.fromSession(session)
+let ticket = try await client.submitControl(vin: vin, action: "lock",
+    parameters: ["lockType": .string("0")], modelCode: modelCode)
+let receipt = try await client.waitForCommand(ticket)
+```
 
-保留严格RSA块、填充与大小校验，未照抄Java示例中较宽松的恢复逻辑。大写处理不受系统地区设置影响。业务成功要求 `status=SUCCEED` 且 `errorCode=200`；HTTP200不等于业务成功。错误保留服务器业务码和说明，不自动换品牌或重试。
+```kotlin
+// 同步 API 放在工作线程，勿阻塞主线程。
+val session = JetourAccountClient(deviceId).loginSMS(phone, code)
+val client = JetourSTSPClient.fromSession(config, session)
+val ticket = client.submitControl(vin, "lock", JSONObject().put("lockType", "0"), modelCode)
+val receipt = client.waitForCommand(ticket)
+```
 
-六端离线测试覆盖签名、账号/设备切换、绑定+分享合并、跨VIN拒绝、错账号/路由、坏RSA填充及未知状态。Android AAR及鸿蒙HAR属于库构建结果，不等于真机端到端验收。用户报告原Java成功与本次SDK尚未联网验证应分别记录。
+```typescript
+const session = await new JetourAccountClient(deviceId).loginSMS(phone, code);
+const client = JetourSTSPClient.fromSession(config, session);
+const ticket = await client.submitControl(vin, 'lock', { 'lockType': '0' }, modelCode);
+const receipt = await client.waitForCommand(ticket);
+```
+
+## 固定接口
+
+| 功能 | POST 路径 |
+|---|---|
+| 密码登录 | `https://uaa-consumer.jetour.com.cn/api/v1/uaa/mobile/token` |
+| 短信发送 | `https://uaa-consumer.jetour.com.cn/api/v1/common/mobile/sms` |
+| 短信登录 | `https://uaa-consumer.jetour.com.cn/api/v1/uaa/mobile/mobile-code-login` |
+| SDK 会话 | `/app-vehicle/v1/appKey/sdkAuth` |
+| 本人及分享车辆 | `/app-btkey/v1/btKey/queryBindList` |
+| 车况 | `/app-vehicle/v2/appVehicle/queryVehStatusEV` |
+| 功能权限 | `/app-vehicle/v1/appVehicle/getVehFuns` |
+| 场景查询 | `/app-vehicle/v1/appVehicle/getSceneControlTask` |
+| 控制提交 | `/app-vehicle/v1/appVehicle/remoteControl` |
+| 原命令回执 | `/app-vehicle/v1/appVehicle/remote/result` |
+
+短信请求按 Java 省略 `tenantId/channelCode/X-BIZ-BRAND`，登录带捷途品牌头，二者不可混用。STSP 使用各包 `stsp_defaults.json` 和独立捷途通道头，不修改原奇瑞客户端的品牌语义；继续使用明文 body 签名、RSA 初始化、AES 业务信封。
+
+状态保留原字段，补齐锁态、电量、续航、车门与坐标别名。`lockParameter` 只接受布尔值判断锁态，不将不明确的 `unlockStatus` 当作锁态；未知值仍为未知。
+
+车辆列表路径里的 `btKey` 仅用于读取账号车辆记录。本云端库不包含数字钥匙签发、注册、配对或蓝牙通信实现。

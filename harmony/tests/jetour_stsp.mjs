@@ -21,16 +21,17 @@ try {
   const end = prior.indexOf('\n`;', start);
   assert(start > 0 && end > start);
   writeFileSync(join(dir, 'adapter.mjs'), prior.slice(start, end));
-  for (const name of ['Protocol', 'STSP', 'JetourSTSP']) {
+  for (const name of ['Protocol', 'STSP', 'STSPFeatures', 'JetourAccount', 'JetourSTSP']) {
     const source = readFileSync(new URL(name + '.ets', sourceRoot), 'utf8')
       .replace(/from '@kit\.[^']+'/g, "from './adapter.mjs'")
-      .replace(/from '\.\/(Protocol|STSP)'/g, "from './$1.mjs'");
+      .replace(/from '\.\/(Protocol|STSP|STSPFeatures)'/g, "from './$1.mjs'");
     const result = ts.transpileModule(source, { reportDiagnostics: true,
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } });
     assert.equal((result.diagnostics || []).filter(d => d.category === ts.DiagnosticCategory.Error).length, 0, name);
     writeFileSync(join(dir, name + '.mjs'), result.outputText);
   }
   const { JetourSTSPClient, normalizeJetourSTSPState } = await import('file://' + join(dir, 'JetourSTSP.mjs'));
+  const { JetourAccountClient } = await import('file://' + join(dir, 'JetourAccount.mjs'));
   const { StspConfig, StspCrypto } = await import('file://' + join(dir, 'STSP.mjs'));
 
   for (const row of vector.crypto) {
@@ -74,6 +75,9 @@ try {
   const AUTH = '/app-vehicle/v1/appKey/sdkAuth';
   const LIST = '/app-btkey/v1/btKey/queryBindList';
   const STATE = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  const CONTROL = '/app-vehicle/v1/appVehicle/remoteControl';
+  const RESULT = '/app-vehicle/v1/appVehicle/remote/result';
+  const SCENES = '/app-vehicle/v1/appVehicle/getSceneControlTask';
   const PERMISSIONS = '/app-vehicle/v1/appVehicle/getVehFuns';
   const secretFor = token => 'fixture-server-key-' + token;
   const keyFor = secret => Buffer.from(createHash('md5').update(secret).digest('hex').slice(8, 24));
@@ -100,7 +104,7 @@ try {
   }
   function server() {
     return {
-      calls: [], list: structuredClone(vector.vehicles.input), wrongVin: false, wrongRoute: false, failedCode: false, wrongUser: false,
+      calls: [], list: structuredClone(vector.vehicles.input), wrongVin: false, wrongRoute: false, failedCode: false, wrongUser: false, controls: 0, commandMode: '',
       async request(method, url, headers, body) {
         const route = new URL(url).pathname;
         this.calls.push({ method, url, route, headers, body });
@@ -124,6 +128,13 @@ try {
         assert.equal(input.vin, vin);
         let value;
         if (route === STATE) value = { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
+        else if (route === CONTROL) {
+          this.controls++; assert.equal(input.modelCode,'fixture-model');
+          if (this.commandMode === 'lost') throw new Error('synthetic interruption');
+          value = {sendId:this.commandMode === 'bad-ack' ? '' : 'fixture-command'};
+        } else if (route === RESULT) {
+          value = {vin,sendId:this.commandMode === 'mismatch' ? 'other' : input.sendId,status:this.commandMode === 'failed' ? 'CMD_FAILED' : 'CMD_SUCCEED',failedReason:'synthetic refusal'};
+        } else if (route === SCENES) value = {vin,tasks:[]};
         else { assert.equal(route, PERMISSIONS); value = { vin, funs: [{ cmdCode: '00714' }] }; }
         if (this.wrongUser) value.userId = 'another-user';
         if (this.failedCode) return { status: 200, body: JSON.stringify({ status: 'SUCCEED', errorCode: '616', body: '' }) };
@@ -185,5 +196,19 @@ try {
   await assert.rejects(held.authenticate(), error => error.kind === 'busy');
   assert.throws(() => held.updateCredentials('new-token', 'fixture-device'), error => error.kind === 'busy');
   release(); assert.equal(await pending, 'fixture-user'); scenarios++;
+
+  const fullServer=server(); const fullClient=new JetourSTSPClient(StspConfig.fromJson(JSON.stringify({...config,base_url:'https://fixture.example'})),'fixture-token','fixture-device',fullServer);
+  let journal=0;
+  const ticket=await fullClient.submitControl(vin,'lock',{lockType:'0'},'fixture-model','',pending=>{assert.equal(pending.accepted,false);assert.equal(fullServer.controls,0);journal++});
+  assert.equal(ticket.seq,'fixture-command');assert.equal(journal,1);assert.equal((await fullClient.waitForCommand(ticket,1000,10)).status,'success');assert.equal(fullServer.controls,1);scenarios++;
+  fullServer.commandMode='failed';assert.equal((await fullClient.commandResult(ticket)).message,'synthetic refusal');
+  fullServer.commandMode='mismatch';await assert.rejects(fullClient.commandResult(ticket),e=>e.kind==='protocol');
+  for(const mode of ['lost','bad-ack']){fullServer.commandMode=mode;const before=fullServer.controls;await assert.rejects(fullClient.submitCommand(vin,{code:'FindCar',value:0},'fixture-model'),e=>e.kind==='uncertain'&&!e.ticket.accepted);assert.equal(fullServer.controls,before+1)}
+  const before=fullServer.controls;await assert.rejects(fullClient.submitCommand(vin,{code:'FindCar'},'fixture-model','','command',()=>{throw new Error('journal unavailable')}));assert.equal(fullServer.controls,before);scenarios++;
+  const accountCalls=[];const accountTransport={async request(method,url,headers,body){accountCalls.push({url,headers,body:JSON.parse(body)});return {status:200,body:JSON.stringify({status:200,data:{accessToken:'access',externalToken:{sdkToken:'sdk'}}})}}};
+  const account=new JetourAccountClient('stable-device',accountTransport);const phone='1'+'3800000000';
+  await account.sendSMS(phone,{verified:'manual'});const session=await account.loginSMS(phone,'123456');await account.login(phone,'synthetic-password');
+  assert.equal(accountCalls[0].headers.tenantId,undefined);assert.deepEqual(accountCalls[0].body.slideVerifyParam,{verified:'manual'});assert.equal(accountCalls[1].headers.channelCode,'jetour');assert.equal(accountCalls[1].body.deviceId,'stable-device');assert.equal(session.sdk_token,'sdk');assert(!('password' in session));
+  assert(JetourSTSPClient.fromSession(config,session,accountTransport) instanceof JetourSTSPClient);scenarios++;
   console.log(JSON.stringify({ module: 'JetourSTSP ArkTS source', scenarios, result: 'passed', nativeProvider: 'not tested', liveNetwork: false }));
 } finally { rmSync(dir, { recursive: true, force: true }); }

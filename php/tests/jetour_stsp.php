@@ -15,7 +15,7 @@ foreach($vectors['crypto'] as $vector){
 $state=JetourStspClient::normalizeState($vectors['state']['input']);foreach($vectors['state']['expected'] as $field=>$value){jetourCheck(array_key_exists($field,$state)&&$state[$field]===$value,'state vector '.$field);}
 
 final class JetourStspFakeTransport implements Transport {
- public int $calls=0;public int $auths=0;public int $states=0;public string $token='fixture-token';public string $device='fixture-device';public string $mode='';public array $lastAuth=[];
+ public int $calls=0;public int $auths=0;public int $states=0;public string $token='fixture-token';public string $device='fixture-device';public string $mode='';public int $controls=0;public array $lastAuth=[];
  public function __construct(public OpenSSLAsymmetricKey $private){}
  public function request(string $method,string $url,array $headers,?string $body,float $timeout):array {
   $this->calls++;jetourCheck($method==='POST'&&parse_url($url,PHP_URL_HOST)==='jetour.invalid','fixed HTTPS endpoint');
@@ -37,6 +37,9 @@ final class JetourStspFakeTransport implements Transport {
    if($this->mode==='duplicate'){$value['bindDtos'][]=$value['bindDtos'][0];}
   }elseif(str_ends_with($path,'queryVehStatusEV')){
    $this->states++;$value=['vin'=>$this->mode==='wrong-vin'?'LVVTEST0000000003':$data['vin'],'lockParameter'=>true,'unlockStatus'=>'1','soc'=>null,'trunkDoor'=>'2'];
+  }elseif(str_ends_with($path,'remoteControl')){$this->controls++;jetourCheck($data['modelCode']==='fixture-model','explicit model');if($this->mode==='lost'){throw new \CheryVehicleSDK\TransportException('synthetic lost response');}$value=['sendId'=>$this->mode==='bad-ack'?'':'fixture-command'];
+  }elseif(str_ends_with($path,'/remote/result')){$value=['sendId'=>$this->mode==='mismatch'?'other':$data['sendId'],'vin'=>$data['vin'],'status'=>$this->mode==='failed'?'CMD_FAILED':'CMD_SUCCEED','failedReason'=>'synthetic refusal'];
+  }elseif(str_ends_with($path,'getSceneControlTask')){$value=['vin'=>$data['vin'],'tasks'=>[]];
   }elseif(str_ends_with($path,'getVehFuns')){$value=['funs'=>[],'modelCode'=>'fixture'];}
   else{throw new RuntimeException('Unexpected route');}
   if(!$auth&&$this->mode==='wrong-user'){$value['userId']='unrelated-account';}
@@ -65,4 +68,21 @@ $http->mode='duplicate';jetourReject(fn()=>$client->vehicles(),'same-group dupli
 $http->mode='wrong-user';jetourReject(fn()=>$client->vehicles(),'response account mismatch rejected');
 $http->mode='bad-padding';$client->updateCredentials('third-token',$http->device);$http->token='third-token';$before=$http->auths;jetourReject(fn()=>$client->authenticate(),'bad RSA padding rejected');jetourCheck($http->auths===$before+1,'one auth attempt');
 jetourCheck(!in_array('call',get_class_methods($client),true)&&!in_array('control',get_class_methods($client),true),'no generic call/control entry');
+
+$http->mode='';$journal=0;
+$ticket=$client->submitControl('LVVTEST0000000001','lock',['lockType'=>'0'],'fixture-model','',function($pending)use(&$journal,$http):void{jetourCheck(!$pending->accepted&&$http->controls===0,'before-submit journal order');$journal++;});
+jetourCheck($ticket->seq==='fixture-command'&&$journal===1,'submit ticket');jetourCheck($client->waitForCommand($ticket,1,.01)->succeeded()&&$http->controls===1,'receipt without resubmit');
+$http->mode='failed';jetourCheck($client->commandResult($ticket)->message==='synthetic refusal','failure reason');
+$http->mode='mismatch';jetourReject(fn()=>$client->commandResult($ticket),'receipt mismatch rejected');
+foreach(['lost','bad-ack'] as $mode){$http->mode=$mode;$before=$http->controls;try{$client->submitControl($ticket->vin,'lock',['lockType'=>'0'],'fixture-model');throw new RuntimeException('uncertainty accepted');}catch(\CheryVehicleSDK\CommandUncertainException $error){jetourCheck(!$error->ticket->accepted&&$http->controls===$before+1,'uncertain single submit');}}
+$before=$http->controls;jetourReject(fn()=>$client->submitControl($ticket->vin,'lock',['lockType'=>'0'],'fixture-model','',function($pending):void{throw new SdkException('journal rejected');}),'callback abort');jetourCheck($http->controls===$before,'callback abort no post');
+final class JetourAccountFake implements Transport {
+ public array $calls=[];
+ public function request(string $method,string $url,array $headers,?string $body,float $timeout):array{$this->calls[]=[$url,$headers,json_decode($body,true)];return ['status'=>200,'body'=>'{"status":200,"data":{"accessToken":"access","externalToken":{"sdkToken":"sdk"}}}'];}
+}
+$accountHttp=new JetourAccountFake();$account=new \CheryVehicleSDK\JetourAccountClient('stable-device',$accountHttp);$phone='1'.'3800000000';
+$account->sendSms($phone,['verified'=>'manual']);jetourCheck(!isset($accountHttp->calls[0][1]['tenantId'])&&$accountHttp->calls[0][2]['slideVerifyParam']===['verified'=>'manual'],'SMS profile');
+$session=$account->loginSms($phone,'123456');jetourCheck($accountHttp->calls[1][2]['deviceId']==='stable-device'&&$accountHttp->calls[1][1]['channelCode']==='jetour','login profile');
+$account->login($phone,'synthetic-password');jetourCheck($session['sdk_token']==='sdk'&&!isset($session['password']),'session');
+jetourCheck(JetourStspClient::fromSession($session,$http,20,$config) instanceof JetourStspClient,'restore session');
 echo 'PASS: '.$jetourChecks." Jetour STSP checks\n";

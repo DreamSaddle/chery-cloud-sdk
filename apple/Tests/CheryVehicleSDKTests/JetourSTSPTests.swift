@@ -12,6 +12,10 @@ private actor JetourReadFake: HTTPTransport {
   var tokens: [String] = []
   var routeOverride: String?
   var code = "200"
+  var commandMode = ""
+  var controls = 0
+  func setCommandMode(_ mode: String) { commandMode = mode }
+  func controlCount() -> Int { controls }
   init(old: JSON, vectors: JSON) throws {
     config = .object(["base_url":.string("https://jetour.mychery.com:86"),"app_id":.string("fixture-app"),
       "app_secret":.string("fixture-secret"),"public_key_base64":old["public_key_base64"]])
@@ -44,6 +48,13 @@ private actor JetourReadFake: HTTPTransport {
       if path.hasSuffix("queryBindList") { XCTAssertEqual(request["brandCode"],.string("JETOUR")); payload = list }
       else if path.hasSuffix("queryVehStatusEV") { payload = state }
       else if path.hasSuffix("getVehFuns") { payload = .object(["vin":request["vin"],"funs":.array([])]) }
+      else if path.hasSuffix("getSceneControlTask") { payload = .object(["vin":request["vin"],"tasks":.array([])]) }
+      else if path.hasSuffix("remoteControl") {
+        controls += 1; XCTAssertEqual(request["modelCode"],.string("fixture-model"))
+        if commandMode == "lost" { throw CheryError.protocolError }
+        payload = .object(["sendId":.string(commandMode == "bad-ack" ? "" : "fixture-command")])
+      }
+      else if path.hasSuffix("/remote/result") { payload = .object(["vin":request["vin"],"sendId":commandMode == "mismatch" ? .string("other") : request["sendId"],"status":.string(commandMode == "failed" ? "CMD_FAILED" : "CMD_SUCCEED"),"failedReason":.string("synthetic refusal")]) }
       else { XCTFail("Unexpected route"); throw CheryError.unsupported }
       encoded = try STSP.aes(Data(payload.compact().utf8),key:key,encrypt:true).base64EncodedString()
     }
@@ -131,5 +142,48 @@ final class JetourSTSPTests: XCTestCase {
     let client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:config)
     do { _ = try await client.vehicles(); XCTFail() } catch CheryError.protocolError {}
     let snapshot = await http.snapshot(); XCTAssertFalse(snapshot.0.contains { $0.hasSuffix("queryVehStatusEV") })
+  }
+}
+
+
+private actor JetourAccountFake: HTTPTransport {
+  var calls: [(String,[String:String],JSON)] = []
+  func snapshot() -> [(String,[String:String],JSON)] { calls }
+  func request(method: String, url: URL, headers: [String:String], body: String?, timeout: TimeInterval) async throws -> HTTPResponse {
+    calls.append((url.path,headers,try JSON.parse(body!)))
+    return HTTPResponse(status:200,body:"{\"status\":200,\"data\":{\"accessToken\":\"access\",\"externalToken\":{\"sdkToken\":\"sdk\"}}}")
+  }
+}
+extension JetourSTSPTests {
+  func testExplicitControlReceiptAndUncertainty() async throws {
+    let http = try transport(), client = try JetourSTSPClient(sdkToken:"fixture-token",deviceId:"stable-device",transport:http,configuration:http.config)
+    let ticket = try await client.submitControl(vin:"LVVTEST0000000001",action:"lock",parameters:["lockType":.string("0")],modelCode:"fixture-model",beforeSubmit: { pending in
+      XCTAssertFalse(pending.accepted); let count = await http.controlCount(); XCTAssertEqual(count,0)
+    })
+    XCTAssertEqual(ticket.seq,"fixture-command")
+    let result = try await client.waitForCommand(ticket,timeout:1,interval:0.01); XCTAssertEqual(result.status,"success")
+    let count = await http.controlCount(); XCTAssertEqual(count,1)
+    await http.setCommandMode("failed"); let failure = try await client.commandResult(ticket); XCTAssertEqual(failure.message,"synthetic refusal")
+    await http.setCommandMode("mismatch"); do { _ = try await client.commandResult(ticket); XCTFail() } catch CheryError.protocolError {}
+    for mode in ["lost","bad-ack"] {
+      await http.setCommandMode(mode); let before = await http.controlCount()
+      do { _ = try await client.submitCommand(vin:ticket.vin,command:.object(["code":.string("FindCar"),"value":.number(0)]),modelCode:"fixture-model"); XCTFail() }
+      catch CheryError.uncertain(let pending) { XCTAssertFalse(pending.accepted) }
+      let after = await http.controlCount(); XCTAssertEqual(after,before+1)
+    }
+    let before = await http.controlCount()
+    do { _ = try await client.submitCommand(vin:ticket.vin,command:.object(["code":.string("FindCar")]),modelCode:"fixture-model",beforeSubmit:{ _ in throw CheryError.busy }); XCTFail() } catch CheryError.busy {}
+    let after = await http.controlCount(); XCTAssertEqual(after,before)
+  }
+  func testAccountHeadersAndPortableSession() async throws {
+    let http = JetourAccountFake(), account = try JetourAccountClient(deviceId:"stable-device",transport:http), phone = "1" + "3800000000"
+    try await account.sendSMS(phone:phone,slideVerifyParam:.object(["verified":.string("manual")]))
+    let session = try await account.loginSMS(phone:phone,code:"123456")
+    _ = try await account.login(phone:phone,password:"synthetic-password")
+    let calls = await http.snapshot()
+    XCTAssertNil(calls[0].1["tenantId"]); XCTAssertEqual(calls[0].2["slideVerifyParam"]["verified"],.string("manual"))
+    XCTAssertEqual(calls[1].1["channelCode"],"jetour"); XCTAssertEqual(calls[1].2["deviceId"],.string("stable-device"))
+    XCTAssertEqual(session["provider"],.string("jetour")); XCTAssertEqual(session["password"],.null)
+    _ = try JetourSTSPClient.fromSession(session)
   }
 }

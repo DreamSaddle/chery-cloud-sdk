@@ -28,6 +28,8 @@ class JetourSTSPTest {
         val tokens = mutableListOf<String>()
         var routeOverride: String? = null
         var code = "200"
+        var commandMode = ""
+        var controls = 0
         override fun request(method: String,url: String,headers: Map<String,String>,body: String?,timeoutMillis: Int): HTTPResponse {
             val endpoint = URL(url); val path = endpoint.path
             assertEquals("POST",method); assertEquals("jetour.mychery.com",endpoint.host); assertEquals(86,endpoint.port)
@@ -43,6 +45,13 @@ class JetourSTSPTest {
                     path.endsWith("queryBindList") -> { assertEquals("JETOUR",request.getString("brandCode")); list }
                     path.endsWith("queryVehStatusEV") -> state
                     path.endsWith("getVehFuns") -> JSONObject().put("vin",request.getString("vin")).put("funs",JSONArray())
+                    path.endsWith("getSceneControlTask") -> JSONObject().put("vin",request.getString("vin")).put("tasks",JSONArray())
+                    path.endsWith("remoteControl") -> {
+                        controls++; assertEquals("fixture-model",request.getString("modelCode"))
+                        if(commandMode=="lost")throw CheryException("transport")
+                        JSONObject().put("sendId",if(commandMode=="bad-ack")"" else "fixture-command")
+                    }
+                    path.endsWith("/remote/result") -> JSONObject().put("vin",request.getString("vin")).put("sendId",if(commandMode=="mismatch")"other" else request.getString("sendId")).put("status",if(commandMode=="failed")"CMD_FAILED" else "CMD_SUCCEED").put("failedReason","synthetic refusal")
                     else -> error("Unexpected route")
                 }
                 Base64.getEncoder().encodeToString(JetourSTSPClient.aes(response.toString().toByteArray(Charsets.UTF_8),key,true))
@@ -119,5 +128,26 @@ class JetourSTSPTest {
         for (invalid in listOf(true,JSONObject.NULL,-1,1.5,9_007_199_254_740_992L,"user\n")) {
             try { JetourSTSPClient.normalizeUserID(invalid); fail() } catch (error: CheryException) { assertEquals("protocol",error.kind) }
         }
+    }
+
+    @Test fun explicitControlReceiptAndUncertainty() {
+        val fake=Fake();val client=JetourSTSPClient(fake.config,"fixture-token","stable-device",fake);val vin="LVVTEST0000000001"
+        val ticket=client.submitControl(vin,"lock",JSONObject().put("lockType","0"),"fixture-model",beforeSubmit={pending->assertFalse(pending.accepted);assertEquals(0,fake.controls)})
+        assertEquals("fixture-command",ticket.seq);assertEquals("success",client.waitForCommand(ticket,1000,10).status);assertEquals(1,fake.controls)
+        fake.commandMode="failed";assertEquals("synthetic refusal",client.commandResult(ticket).message)
+        fake.commandMode="mismatch";try{client.commandResult(ticket);fail()}catch(e:CheryException){assertEquals("protocol",e.kind)}
+        for(mode in listOf("lost","bad-ack")){fake.commandMode=mode;val before=fake.controls;try{client.submitCommand(vin,JSONObject().put("code","FindCar").put("value",0),"fixture-model");fail()}catch(e:CheryException){assertEquals("uncertain",e.kind);assertFalse(e.ticket!!.accepted)};assertEquals(before+1,fake.controls)}
+        val before=fake.controls;try{client.submitCommand(vin,JSONObject().put("code","FindCar"),"fixture-model",beforeSubmit={throw CheryException("busy")});fail()}catch(e:CheryException){assertEquals("busy",e.kind)};assertEquals(before,fake.controls)
+    }
+    @Test fun accountHeadersAndPortableSession() {
+        val calls=mutableListOf<Pair<Map<String,String>,JSONObject>>()
+        val http=object:HTTPTransport {override fun request(method:String,url:String,headers:Map<String,String>,body:String?,timeoutMillis:Int):HTTPResponse {
+            calls.add(headers to JSONObject(body!!));return HTTPResponse(200,"{\"status\":200,\"data\":{\"accessToken\":\"access\",\"externalToken\":{\"sdkToken\":\"sdk\"}}}")
+        }}
+        val account=JetourAccountClient("stable-device",http);val phone="1"+"3800000000"
+        account.sendSMS(phone,JSONObject().put("verified","manual"));val session=account.loginSMS(phone,"123456");account.login(phone,"synthetic-password")
+        assertFalse(calls[0].first.containsKey("tenantId"));assertEquals("manual",calls[0].second.getJSONObject("slideVerifyParam").getString("verified"))
+        assertEquals("jetour",calls[1].first["channelCode"]);assertEquals("stable-device",calls[1].second.getString("deviceId"));assertFalse(session.has("password"));assertEquals("sdk",session.getString("sdk_token"))
+        JetourSTSPClient.fromSession(Fake().config,session,http)
     }
 }

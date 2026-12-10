@@ -9,12 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJetourSTSPSharedVectors(t *testing.T) {
@@ -64,6 +66,8 @@ type jetourFixture struct {
 	token, device        string
 	auths, lists, states int
 	mode                 string
+	controls             int
+	receipt              string
 	lastAuth             map[string]any
 }
 
@@ -140,6 +144,29 @@ func newJetourFixture(t *testing.T) (*JetourSTSPClient, *jetourFixture) {
 				vin = "LVVTEST0000000003"
 			}
 			value = map[string]any{"vin": vin, "lockParameter": true, "unlockStatus": "1", "soc": nil, "trunkDoor": "2"}
+		case jetourSTSPControl:
+			f.controls++
+			if f.mode == "lost" {
+				return nil, fmt.Errorf("synthetic transport interruption")
+			}
+			if body["modelCode"] != "fixture-model" {
+				t.Fatal("explicit model lost")
+			}
+			value = map[string]any{"sendId": "fixture-command"}
+			if f.mode == "bad-ack" {
+				value["sendId"] = ""
+			}
+		case jetourSTSPResult:
+			value = map[string]any{"sendId": body["sendId"], "vin": body["vin"], "status": "CMD_SUCCEED"}
+			if f.receipt == "failed" {
+				value["status"] = "CMD_FAILED"
+				value["failedReason"] = "synthetic refusal"
+			}
+			if f.receipt == "mismatch" {
+				value["sendId"] = "other"
+			}
+		case jetourSTSPScenes:
+			value = map[string]any{"vin": body["vin"], "tasks": []any{}}
 		case jetourSTSPPermissions:
 			value = map[string]any{"funs": []any{}, "modelCode": "fixture"}
 		default:
@@ -262,5 +289,90 @@ func TestJetourSTSPMalformedAuthDoesNotCacheOrAllowControls(t *testing.T) {
 	before := f.auths
 	if _, e := c.request(context.Background(), "/app-vehicle/v1/appVehicle/remoteControl", map[string]any{}, nil); e == nil || f.auths != before {
 		t.Fatal("control path accepted")
+	}
+}
+
+func TestJetourFullFlowSubmitReceiptAndUncertainty(t *testing.T) {
+	c, f := newJetourFixture(t)
+	ctx := context.Background()
+	vin := "LVVTEST0000000001"
+	journal := 0
+	ticket, e := c.SubmitControl(ctx, vin, "lock", map[string]any{"lockType": "0"}, "fixture-model", "", func(v Ticket) error {
+		if v.Accepted || f.controls != 0 {
+			t.Fatal("journal order")
+		}
+		journal++
+		return nil
+	})
+	if e != nil || ticket.Seq != "fixture-command" || journal != 1 {
+		t.Fatal("submit", e)
+	}
+	result, e := c.WaitForCommand(ctx, ticket, time.Second, time.Millisecond)
+	if e != nil || result.Status != "success" || f.controls != 1 {
+		t.Fatal("receipt", e)
+	}
+	f.receipt = "failed"
+	result, e = c.CommandResult(ctx, ticket)
+	if e != nil || result.Status != "failed" || result.Message != "synthetic refusal" {
+		t.Fatal("reason", e)
+	}
+	f.receipt = "mismatch"
+	if _, e = c.CommandResult(ctx, ticket); e == nil {
+		t.Fatal("wrong receipt accepted")
+	}
+	for _, mode := range []string{"lost", "bad-ack"} {
+		f.mode = mode
+		before := f.controls
+		_, e = c.SubmitControl(ctx, vin, "lock", map[string]any{"lockType": "0"}, "fixture-model", "", nil)
+		var uncertain *CommandUncertainError
+		if !errors.As(e, &uncertain) || f.controls != before+1 {
+			t.Fatal("must not retry", e)
+		}
+	}
+	before := f.controls
+	_, e = c.SubmitControl(ctx, vin, "lock", map[string]any{"lockType": "0"}, "fixture-model", "", func(Ticket) error { return fmt.Errorf("journal refused") })
+	if e == nil || f.controls != before {
+		t.Fatal("callback failure sent")
+	}
+}
+func TestJetourAccountHeadersAndSession(t *testing.T) {
+	calls := 0
+	phone := "1" + "3800000000"
+	transport := jetourTestDoer(func(r *http.Request) (*http.Response, error) {
+		calls++
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		if strings.HasSuffix(r.URL.Path, "/sms") {
+			if r.Header.Get("tenantId") != "" || body["slideVerifyParam"] == nil {
+				t.Fatal("SMS profile")
+			}
+		} else {
+			if r.Header.Get("channelCode") != "jetour" {
+				t.Fatal("login profile")
+			}
+			if strings.HasSuffix(r.URL.Path, "mobile-code-login") && body["deviceId"] != "stable-device" {
+				t.Fatal("device identity")
+			}
+		}
+		return response(200, `{"status":200,"data":{"accessToken":"access","externalToken":{"sdkToken":"sdk"}}}`), nil
+	})
+	account, e := NewJetourAccountClient("stable-device", JetourAccountOptions{HTTP: transport})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = account.SendSMS(context.Background(), phone, map[string]any{"verified": "manual"}); e != nil {
+		t.Fatal(e)
+	}
+	session, e := account.LoginSMS(context.Background(), phone, "123456")
+	if e != nil || session.SDKToken != "sdk" {
+		t.Fatal(e)
+	}
+	_, e = account.Login(context.Background(), phone, "synthetic-password")
+	if e != nil || calls != 3 {
+		t.Fatal(e)
+	}
+	raw, _ := json.Marshal(session)
+	if strings.Contains(string(raw), "password") || !strings.Contains(string(raw), "sdk_token") {
+		t.Fatal("session export")
 	}
 }

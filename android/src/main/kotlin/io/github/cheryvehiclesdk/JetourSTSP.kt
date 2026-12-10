@@ -16,7 +16,7 @@ import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
-/** Read-only alternate Jetour profile supplied by the user. No login/SMS or vehicle controls.
+/** Jetour STSP vehicle operations. Account login uses JetourAccountClient.
  * Synchronous serialized operations: call on a worker thread. The source Config is copied.
  */
 class JetourSTSPClient(
@@ -32,7 +32,7 @@ class JetourSTSPClient(
     private val random = SecureRandom()
 
     init {
-        require(validCredential(sdkToken) && validCredential(deviceId) && timeoutMillis > 0)
+        require(validCredential(sdkToken) && validCredential(deviceId) && timeoutMillis in 1..120_000)
         require(settings.getString("base_url") == "https://jetour.mychery.com:86")
         require(validCredential(settings.getString("app_id")) && validCredential(settings.getString("app_secret")))
         publicKey(settings)
@@ -60,6 +60,73 @@ class JetourSTSPClient(
         request(PERMISSIONS,JSONObject().put("userId",authenticated!!.getString("userId")).put("vin",vin),sessionKey()).also {
             if (it.has("vin") && !it.isNull("vin") && it.opt("vin") != vin) throw CheryException("protocol")
         }
+    }
+    @Synchronized fun scenes(vin: String): JSONObject = operation {
+        requireVehicle(vin)
+        request(SCENES, vehicleBody(vin), sessionKey()).also { if(it.has("vin") && it.opt("vin") != vin)throw CheryException("protocol") }
+    }
+    fun submitControl(vin: String, action: String, parameters: JSONObject, modelCode: String, pcode: String = "",
+                      beforeSubmit: ((CommandTicket) -> Unit)? = null): CommandTicket =
+        submitCommand(vin, STSP.control(action, JSONObject(parameters.toString())).getJSONObject("command"),
+                      modelCode, pcode, action, beforeSubmit)
+
+    fun submitFeature(vin: String, feature: String, parameters: JSONObject, modelCode: String, pcode: String = "",
+                      beforeSubmit: ((CommandTicket) -> Unit)? = null): CommandTicket =
+        submitCommand(vin, STSPFeatures.command(feature, parameters), modelCode, pcode, feature, beforeSubmit)
+
+    @Synchronized fun submitCommand(vin: String, command: JSONObject, modelCode: String, pcode: String = "",
+                                    action: String = "command", beforeSubmit: ((CommandTicket) -> Unit)? = null): CommandTicket = operation {
+        val body = STSP.rawBody(command, modelCode, pcode)
+        require(validCredential(action))
+        requireVehicle(vin)
+        body.put("vin", vin).put("userId", authenticated!!.getString("userId"))
+        val pending = CommandTicket(vin, "", "jetour:" + action, accepted = false, platform = 2)
+        var sent = false
+        try {
+            val result = request(CONTROL, body, sessionKey(), beforeSend = {
+                beforeSubmit?.invoke(pending)
+                sent = true
+            })
+            val sendId = result.opt("sendId")
+            if (sendId !is String || !validCredential(sendId) || sendId == "0") throw CheryException("protocol")
+            CommandTicket(vin, sendId, pending.action, platform = 2)
+        } catch (e: STSPException) {
+            throw e
+        } catch (e: Exception) {
+            if (sent) throw CheryException("uncertain", ticket = pending)
+            throw e
+        }
+    }
+    private fun vehicleBody(vin: String): JSONObject =
+        JSONObject().put("userId", authenticated!!.getString("userId")).put("vin", vin)
+
+    private fun requireVehicle(vin: String) {
+        checkVIN(vin)
+        if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
+    }
+
+    @Synchronized fun commandResult(ticket: CommandTicket): CommandResult = operation { receipt(ticket, timeoutMillis) }
+    private fun receipt(ticket: CommandTicket, requestTimeout: Int): CommandResult {
+        require(ticket.platform == 2 && ticket.action.startsWith("jetour:") && validCredential(ticket.seq) && ticket.seq != "0")
+        requireVehicle(ticket.vin)
+        val value = request(RESULT, vehicleBody(ticket.vin).put("sendId", ticket.seq),sessionKey(),requestTimeoutMillis=requestTimeout)
+        if(value.opt("status") !is String || value.optString("status").isEmpty())throw CheryException("protocol")
+        return STSP.result(value,ticket)
+    }
+    @Synchronized fun waitForCommand(ticket: CommandTicket, timeoutMillis: Long = 50_000,
+                                    intervalMillis: Long = 3_000): CommandResult = operation {
+        require(timeoutMillis in 1..600_000 && intervalMillis in 1..60_000)
+        val start = System.nanoTime()
+        while (true) {
+            val remaining = timeoutMillis - (System.nanoTime() - start) / 1_000_000
+            if (remaining <= 0) throw CheryException("timeout", ticket = ticket)
+            val result = receipt(ticket, minOf(this.timeoutMillis.toLong(), remaining).toInt().coerceAtLeast(1))
+            if ((System.nanoTime() - start) / 1_000_000 >= timeoutMillis) throw CheryException("timeout", ticket = ticket)
+            if (result.status in setOf("success", "failed")) return@operation result
+            Thread.sleep(minOf(intervalMillis, timeoutMillis - (System.nanoTime() - start) / 1_000_000).coerceAtLeast(1))
+        }
+        @Suppress("UNREACHABLE_CODE")
+        throw CheryException("timeout", ticket = ticket)
     }
     private inline fun <T> operation(block: () -> T): T {
         if (active) throw CheryException("busy")
@@ -99,12 +166,15 @@ class JetourSTSPClient(
         out.put("body",Base64.getEncoder().encodeToString(encrypted))
         return out
     }
-    private fun request(path: String, body: JSONObject, key: ByteArray?): JSONObject {
-        if (path !in setOf(AUTH,LIST,STATE,PERMISSIONS)) throw CheryException("unsupported")
+    private fun request(path: String, body: JSONObject, key: ByteArray?, beforeSend: (() -> Unit)? = null,
+                        requestTimeoutMillis: Int = timeoutMillis): JSONObject {
+        if (path !in setOf(AUTH,LIST,STATE,PERMISSIONS,SCENES,CONTROL,RESULT) || (path in setOf(SCENES,CONTROL,RESULT) && key == null)) throw CheryException("unsupported")
+        val prepared = wire(path, body, key).toString()
+        if (path == CONTROL) beforeSend?.invoke()
         val response = transport.request("POST",settings.getString("base_url") + path,
             mapOf("Content-Type" to "application/json; charset=utf-8","User-Agent" to "okhttp/4.12.0",
                 "Access_token" to token,"tenantId" to "jetour","channelCode" to "jetour",
-                "channel_code" to "jetour","X-BIZ-BRAND" to "jetour"),wire(path,body,key).toString(),timeoutMillis)
+                "channel_code" to "jetour","X-BIZ-BRAND" to "jetour"),prepared,requestTimeoutMillis)
         if (response.status == 401) { authenticated = null; discovered = emptyList(); throw CheryException("authentication") }
         if (response.status !in 200..299) throw CheryException("http",response.status.toString())
         if (response.body.toByteArray(Charsets.UTF_8).size > 2_000_000) throw CheryException("protocol")
@@ -129,6 +199,14 @@ class JetourSTSPClient(
     }
 
     companion object {
+        private const val SCENES = "/app-vehicle/v1/appVehicle/getSceneControlTask"
+        private const val CONTROL = "/app-vehicle/v1/appVehicle/remoteControl"
+        private const val RESULT = "/app-vehicle/v1/appVehicle/remote/result"
+        fun fromSession(config: Config, session: JSONObject, transport: HTTPTransport = NativeHTTPTransport()): JetourSTSPClient {
+            require(session.opt("version") == 1 && session.opt("provider") == "jetour")
+            return JetourSTSPClient(config, session.getString("sdk_token"), session.getString("device_id"), transport)
+        }
+
         private const val AUTH = "/app-vehicle/v1/appKey/sdkAuth"
         private const val LIST = "/app-btkey/v1/btKey/queryBindList"
         private const val STATE = "/app-vehicle/v2/appVehicle/queryVehStatusEV"

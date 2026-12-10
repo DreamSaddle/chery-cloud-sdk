@@ -18,6 +18,76 @@ export class StspError extends CheryError {
   }
 }
 export class StspCrypto {
+  static controlCommand(action: string, params: JsonObject): JsonObject {
+    const command: JsonObject = {};
+    if(action==='air' && params['frontDefrosting']!==undefined){
+      const value=params['frontDefrosting'];if(Object.keys(params).length!==1||!['0','1'].includes(str(value))||typeof value!=='string'){throw new CheryError('unsupported');}command['code']='DEFROSTING';command['value']=value==='0'?2:1;
+    } else if (['lock', 'unlock'].includes(action) && str(params['lockType']) === (action === 'lock' ? '0' : '1') && Object.keys(params).every((key: string) => key === 'lockType')) {
+      command['code'] = 'Fortification'; command['value'] = action === 'lock' ? '0' : '1';
+    } else if (['engine', 'engine_start', 'engine_stop'].includes(action)) {
+      if (Object.keys(params).some((key: string) => !['controlType', 'times'].includes(key)) || !['0', '1'].includes(str(params['controlType']))) { throw new CheryError('unsupported'); }
+      command['code'] = 'StartVehicle'; command['value'] = str(params['controlType']) === '1' ? 1 : 2;
+    } else if (action === 'tailgate') {
+      if (Object.keys(params).some((key: string) => key !== 'controlType') || !['0', '1'].includes(str(params['controlType']))) { throw new CheryError('unsupported'); }
+      command['code'] = 'TRUNK_DOOR'; command['value'] = str(params['controlType']) === '1' ? 1 : 2;
+    } else if (action === 'window' || ['window_open', 'window_close', 'window_vent'].includes(action)) {
+      if (Object.keys(params).some((key: string) => key !== 'controlType') || !['0', '1', '2'].includes(str(params['controlType']))) { throw new CheryError('unsupported'); }
+      if (str(params['controlType']) === '1') { command['code'] = 'WinSkylight'; command['extCmd'] = ['leftBackWindow', 'rightBackWindow', 'leftFrontWindow', 'rightFrontWindow'].map((code: string): JsonObject => { return { 'code': code, 'value': 2 }; }); }
+      else { command['code'] = 'WINDOW_ALL'; command['value'] = str(params['controlType']) === '0' ? 2 : 1; }
+    } else if (action === 'find_car') {
+      if (Object.keys(params).some((key: string) => !['controlType'].includes(key))) { throw new CheryError('unsupported'); }
+      const mode=params['controlType']; if (typeof mode !== 'number') { throw new CheryError('invalidInput'); }
+      const values: JsonObject = {'1':0,'2':1,'3':2}; const value=values[str(mode)]; if (value === undefined) {throw new CheryError('invalidInput');} command['code']='FindCar'; command['value']=value;
+    } else if (action === 'sunroof') {
+      if (Object.keys(params).some((key: string) => !['controlType', 'skylightType'].includes(key)) || params['skylightType'] !== '0') { throw new CheryError('unsupported'); }
+      const mode=params['controlType']; if (typeof mode !== 'string') { throw new CheryError('invalidInput'); }
+      const values: JsonObject = {'0':1,'1':0,'2':3}; const value=values[str(mode)]; if (value === undefined) {throw new CheryError('invalidInput');} command['code']='SkyWindow'; command['value']=value;
+    } else if (action === 'charge_start_stop_control') {
+      if (Object.keys(params).some((key: string) => !['controlType'].includes(key))) { throw new CheryError('unsupported'); }
+      const mode=params['controlType']; if (typeof mode !== 'string') { throw new CheryError('invalidInput'); }
+      const values: JsonObject = {'0':0,'1':2}; const value=values[str(mode)]; if (value === undefined) {throw new CheryError('invalidInput');} command['code']='CHARGE_TYPE'; command['value']=value;
+    } else if (action === 'steering_wheel_control') {
+      if (Object.keys(params).some((key: string) => !['controlType', 'level'].includes(key))) { throw new CheryError('unsupported'); }
+      const mode=params['controlType']; if (typeof mode !== 'string') { throw new CheryError('invalidInput'); }
+      const values: JsonObject = {'0':2,'1':1}; const value=values[str(mode)]; if (value === undefined) {throw new CheryError('invalidInput');} command['code']='STEERING_WHEEL_HEATING'; command['value']=value;
+      const level=params['level'] ?? 0; if (typeof level !== 'number' || !Number.isInteger(level) || level<0 || level>2147483647) {throw new CheryError('invalidInput');} const extensions:JsonObject[]=[{'code':'STEERING_WHEEL_HEATING_TEMPT','value':0},{'code':'HEATING_GEAR_TEMPT','value':level}];command['extCmd']=extensions;
+    } else if (action === 'seat') {
+      const heat: Record<string,string> = {'mSeatHeating':'LEFTHEAT','pSeatHeating':'RIGHTHEAT','blSeatHeating':'BACKLEFTHEAT','bmSeatHeating':'BACKMIDDLEHEAT','brSeatHeating':'BACKRIGHTHEAT'};
+      const vent: Record<string,string> = {'mSeatAiry':'LEFTBLOW','pSeatAiry':'RIGHTBLOW'};
+      const keys = Object.keys(params);
+      if (keys.length === 0 || keys.some((k:string) => !heat[k] && !vent[k])) { throw new CheryError('unsupported'); }
+      const heating = keys.every((k:string) => heat[k] !== undefined);
+      if (!heating && !keys.every((k:string) => vent[k] !== undefined)) { throw new CheryError('unsupported'); }
+      keys.forEach((k:string) => { if (typeof params[k] !== 'string' || String(params[k]).length !== 1 || !/^[0-3]$/.test(String(params[k]))) { throw new CheryError('invalidInput'); } });
+      command['code'] = heating ? 'SEAT_HEATING' : 'SEAT_VEN';
+      if (heating && Object.keys(heat).every((k:string) => params[k] === '0')) { command['value'] = 2; }
+      else {command['value'] = 1; const fields = heating ? heat : vent; command['extCmd'] = Object.keys(fields).filter((k:string) => params[k] !== undefined).map((k:string):JsonObject => { return {'code':fields[k],'value':params[k] === '0' ? 8 : Number(params[k])}; });}
+    } else if (action === 'air') {
+      if (Object.keys(params).some((key: string) => !['airType', 'airControlType', 'temperature', 'times'].includes(key)) || (params['airType'] !== undefined && str(params['airType']) !== '0') || !['0', '1'].includes(str(params['airControlType']))) { throw new CheryError('unsupported'); }
+      command['code'] = 'AutoAirConditioner'; command['value'] = Number(params['airControlType']);
+      if (str(params['airControlType']) === '1') {
+        const temperature = Number(params['temperature']); if (!str(params['temperature']).trim() || !Number.isFinite(temperature) || temperature < 16 || temperature > 32) { throw new CheryError('invalidInput'); }
+        command['extCmd'] = [{ 'code': 'mainAcTemperature', 'value': temperature }, { 'code': 'viceAcTemperature', 'value': temperature }] as JsonObject[];
+      }
+    } else { throw new CheryError('unsupported'); }
+    return command;
+  }
+  static validateCommand(command: JsonObject, depth: number = 0, count: number[] = [0]): JsonObject {
+    count[0]++; if (depth > 4 || count[0] > 128 || Object.keys(command).some((key: string) => !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || ['userId', 'vin', 'path', 'constructor', 'prototype', '__proto__'].includes(key)) || typeof command['code'] !== 'string' || !str(command['code']).trim() || str(command['code']).length > 128) { throw new CheryError('invalidInput'); }
+    const out: JsonObject = { 'code': command['code'] };
+    Object.keys(command).forEach((key: string) => {
+      if (key === 'code' || key === 'extCmd') { return; }
+      const value = command[key];
+      if (value === undefined || (value !== null && !['string', 'number', 'boolean'].includes(typeof value)) || (typeof value === 'number' && !Number.isFinite(value as number)) || (typeof value === 'string' && str(value).length > 4096)) { throw new CheryError('invalidInput'); }
+      out[key] = value;
+    });
+    if (command['extCmd'] !== undefined) {
+      if (!Array.isArray(command['extCmd']) || (command['extCmd'] as Object[]).length > 32) { throw new CheryError('invalidInput'); }
+      out['extCmd'] = (command['extCmd'] as Object[]).map((item: Object): JsonObject => StspCrypto.validateCommand(object(item), depth + 1, count));
+    }
+    return out;
+  }
+
   static async digest(algorithm: string, text: string): Promise<Uint8Array> { const d = cryptoFramework.createMd(algorithm); await d.update({ data: C.bytes(text) }); return (await d.digest()).data; }
   static async aesKey(secret: string): Promise<Uint8Array> { const d = await StspCrypto.digest('MD5', secret); let hex = ''; d.forEach((b: number) => { hex += b.toString(16).padStart(2, '0'); }); return C.bytes(hex.substring(8, 24)); }
   static async aes(data: Uint8Array, secret: string, decrypt: boolean): Promise<Uint8Array> {

@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from chery_vehicle_sdk import JetourSTSPClient, normalize_jetour_stsp_state
 from chery_vehicle_sdk.errors import AuthenticationError, BusinessError, ProtocolError
-from chery_vehicle_sdk.jetour_stsp import AUTH, VEHICLES, STATE, PERMISSIONS
+from chery_vehicle_sdk.jetour_stsp import AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT
 from chery_vehicle_sdk.stsp import aes, compact, derived_key, rsa_response
 
 JSON = json
@@ -32,6 +32,7 @@ class Gateway:
         self.bad_route = False
         self.response_prefix = True
         self.wrong_vin = False
+        self.command_mode = ""
         self.bad_rsa = False
         self.wrong_user = False
 
@@ -41,7 +42,7 @@ class Gateway:
     def request(self, method, url, *, headers, json, **kwargs):
         wire = json
         route = urlsplit(url).path
-        assert method == 'POST' and route in (AUTH, VEHICLES, STATE, PERMISSIONS)
+        assert method == 'POST' and route in (AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT)
         assert kwargs['allow_redirects'] is False
         assert all(headers[k] == 'jetour' for k in ('tenantId', 'channelCode', 'channel_code', 'X-BIZ-BRAND'))
         token = headers['Access_token']
@@ -63,6 +64,15 @@ class Gateway:
             if route == VEHICLES:
                 assert body['brandCode'] == 'JETOUR'
                 result = self.vehicles
+            elif route == CONTROL:
+                assert body['modelCode'] == 'fixture-model'
+                if self.command_mode == 'lost':
+                    raise requests.ConnectionError('synthetic interruption')
+                result = {'sendId': '' if self.command_mode == 'bad-ack' else 'fixture-command'}
+            elif route == RESULT:
+                result = {'sendId': 'other' if self.command_mode == 'wrong-ticket' else body['sendId'],
+                          'vin': body['vin'], 'status': 'CMD_FAILED' if self.command_mode == 'failed' else 'CMD_SUCCEED',
+                          'failedReason': 'synthetic vehicle refusal' if self.command_mode == 'failed' else ''}
             elif route == STATE:
                 result = copy.deepcopy(self.state)
                 result['vin'] = 'L' + '9' * 16 if self.wrong_vin else body['vin']
@@ -197,3 +207,58 @@ class JetourSTSPTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class JetourFullFlowTests(unittest.TestCase):
+    setUpClass = JetourSTSPTests.__dict__["setUpClass"]
+    setUp = JetourSTSPTests.setUp
+    def test_submit_once_and_query_original_receipt(self):
+        journal = []
+        ticket = self.client.submit_control(self.vin, 'lock', {'lockType': '0'}, model_code='fixture-model',
+            before_submit=lambda pending: journal.append((pending, len(self.gateway.calls))))
+        self.assertFalse(journal[0][0].accepted)
+        self.assertEqual('fixture-command', ticket.seq)
+        self.assertEqual('success', self.client.wait_for_command(ticket, timeout=1, interval=.01).status)
+        self.assertEqual(1, sum(x[0] == CONTROL for x in self.gateway.calls))
+        self.gateway.command_mode = 'failed'
+        self.assertIn('synthetic vehicle refusal', self.client.command_result(ticket).message)
+        self.gateway.command_mode = 'wrong-ticket'
+        with self.assertRaises(ProtocolError): self.client.command_result(ticket)
+
+    def test_preparation_failure_never_sends_and_lost_ack_never_retries(self):
+        from chery_vehicle_sdk.errors import CommandUncertain
+        def stop(_): raise RuntimeError('journal unavailable')
+        with self.assertRaises(RuntimeError):
+            self.client.submit_command(self.vin, {'code': 'FindCar', 'value': 0}, model_code='fixture-model', before_submit=stop)
+        self.assertFalse(any(x[0] == CONTROL for x in self.gateway.calls))
+        for mode in ('lost', 'bad-ack'):
+            self.gateway.command_mode = mode
+            before = sum(x[0] == CONTROL for x in self.gateway.calls)
+            with self.assertRaises(CommandUncertain) as error:
+                self.client.submit_command(self.vin, {'code': 'FindCar', 'value': 0}, model_code='fixture-model')
+            self.assertFalse(error.exception.ticket.accepted)
+            self.assertEqual(before+1, sum(x[0] == CONTROL for x in self.gateway.calls))
+        with self.assertRaises(ValueError): self.client.submit_command(self.vin, {'code': 'FindCar'}, model_code='')
+
+    def test_account_headers_manual_captcha_and_session(self):
+        from chery_vehicle_sdk import JetourAccountClient, jetour_client_from_session
+        calls = []
+        class AccountHTTP:
+            def request(inner, method, url, **kwargs):
+                calls.append((url, kwargs))
+                response = requests.Response(); response.status_code = 200
+                response._content = json.dumps({'status': 200, 'data': {'accessToken': 'access', 'externalToken': {'sdkToken': 'sdk'}}}).encode()
+                return response
+        account = JetourAccountClient(device_id='stable-device', http=AccountHTTP())
+        phone = '1' + '3800000000'
+        account.send_sms(phone, slide_verify_param={'verified': 'manual-result'})
+        self.assertNotIn('tenantId', calls[-1][1]['headers'])
+        self.assertEqual({'verified': 'manual-result'}, calls[-1][1]['json']['slideVerifyParam'])
+        session = account.login_sms(phone, '123456')
+        self.assertEqual('stable-device', calls[-1][1]['json']['deviceId'])
+        self.assertEqual('jetour', calls[-1][1]['headers']['channelCode'])
+        self.assertEqual({'version','provider','device_id','access_token','sdk_token'}, set(session))
+        self.assertIsInstance(jetour_client_from_session(session, config=self.gateway.config, http=self.gateway), JetourSTSPClient)
+        account.login(phone, 'synthetic-password')
+        self.assertEqual('synthetic-password', calls[-1][1]['json']['password'])
+        self.assertNotIn('password', session)

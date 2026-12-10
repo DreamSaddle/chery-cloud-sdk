@@ -1,10 +1,11 @@
-"""Independent Jetour Java-compatible STSP read adapter; no account login or controls."""
+"""Jetour Java-compatible STSP vehicle operations."""
 import base64
 import copy
 import hashlib
 import json
 import re
 import threading
+import time
 from importlib.resources import files
 from urllib.parse import urlsplit
 
@@ -13,13 +14,19 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from .errors import AuthenticationError, BusinessError, ProtocolError, TransportError
+from . import stsp
+from .models import CommandTicket
+from .errors import CommandTimeout, CommandUncertain
 from .stsp import aes, compact, derived_key, envelope, rsa_response
 
 AUTH = '/app-vehicle/v1/appKey/sdkAuth'
 VEHICLES = '/app-btkey/v1/btKey/queryBindList'
 STATE = '/app-vehicle/v2/appVehicle/queryVehStatusEV'
 PERMISSIONS = '/app-vehicle/v1/appVehicle/getVehFuns'
-_ROUTES = frozenset((AUTH, VEHICLES, STATE, PERMISSIONS))
+SCENES = '/app-vehicle/v1/appVehicle/getSceneControlTask'
+CONTROL = '/app-vehicle/v1/appVehicle/remoteControl'
+RESULT = '/app-vehicle/v1/appVehicle/remote/result'
+_ROUTES = frozenset((AUTH, VEHICLES, STATE, PERMISSIONS, SCENES, CONTROL, RESULT))
 _RESPONSE_PREFIX = '/jetour.mychery.com:86'
 
 
@@ -79,7 +86,7 @@ class JetourSTSPClient:
     """Uses the supplied Jetour SDK token with its own account/device-bound AES session.
 
     The default profile follows the supplied Java implementation, not the historical iOS appId.
-    Construction/update do not perform HTTP. All requests are single attempts and fixed read routes.
+    Construction/update do not perform HTTP. Requests use fixed routes and single attempts.
     """
     def __init__(self, *, sdk_token, device_id, config=None, http=None, timeout=20):
         defaults = json.loads(files('chery_vehicle_sdk').joinpath('stsp_defaults.json').read_text()) if config is None else config
@@ -125,18 +132,20 @@ class JetourSTSPClient:
     def __exit__(self, *args):
         self.close()
 
-    def _request(self, path, body, *, key=None):
-        if path not in _ROUTES:
-            raise ValueError('Unsupported Jetour read route')
+    def _request(self, path, body, *, key=None, before_send=None, timeout=None):
+        if path not in _ROUTES or (path in (CONTROL, RESULT, SCENES) and key is None):
+            raise ValueError('Unsupported Jetour route or missing authenticated session')
         plain = compact(body).encode('utf-8')
         encrypted = self._key.encrypt(plain, padding.PKCS1v15()) if key is None else aes(plain, key, True)
         wire = envelope(self._config, path, body, encrypted)
         headers = {'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'okhttp/4.12.0',
                    'Access_token': self._sdk_token, 'tenantId': 'jetour', 'channelCode': 'jetour',
                    'channel_code': 'jetour', 'X-BIZ-BRAND': 'jetour'}
+        if path == CONTROL and before_send is not None:
+            before_send()
         try:
             response = self.http.request('POST', self._config['base_url'].rstrip('/') + path,
-                                         headers=headers, json=wire, timeout=self.timeout, allow_redirects=False)
+                                         headers=headers, json=wire, timeout=self.timeout if timeout is None else min(self.timeout, timeout), allow_redirects=False)
         except requests.RequestException:
             raise TransportError('Jetour STSP transport failed; request not retried') from None
         if response.status_code == 401:
@@ -238,3 +247,94 @@ class JetourSTSPClient:
 
     def permissions(self, vin):
         return self._bound_read(PERMISSIONS, vin)
+
+
+    def scenes(self, vin):
+        with self._lock:
+            return self._read_vehicle(SCENES, vin)
+
+    def submit_control(self, vin, action, params, *, model_code, pcode='', before_submit=None):
+        return self.submit_command(vin, stsp.command(action, copy.deepcopy(params)), model_code=model_code,
+                                   pcode=pcode, action=action, before_submit=before_submit)
+
+    def submit_feature(self, vin, feature, params=None, *, model_code, pcode='', before_submit=None):
+        from .stsp_features import stsp_feature_command
+        return self.submit_command(vin, stsp_feature_command(feature, params), model_code=model_code,
+                                   pcode=pcode, action=feature, before_submit=before_submit)
+
+    def submit_command(self, vin, command, *, model_code, pcode='', action='command', before_submit=None):
+        command = stsp.validate_command(command)
+        vin = _vin(vin)
+        _text(model_code, 'model code', 128)
+        if not isinstance(pcode, str) or len(pcode.encode()) > 256:
+            raise ValueError('Invalid control credential')
+        _text(action, 'command action', 128)
+        if before_submit is not None and not callable(before_submit):
+            raise ValueError('before_submit must be callable')
+        with self._lock:
+            self._require_vehicle(vin)
+            pending = CommandTicket(vin, '', 'jetour:' + action, accepted=False, platform=2)
+            sent = False
+            binding = (self._sdk_token, self._device_id, self._auth)
+            def mark_sent():
+                nonlocal sent
+                if before_submit is not None:
+                    before_submit(pending)
+                if (self._sdk_token, self._device_id, self._auth) != binding:
+                    raise AuthenticationError('Jetour credentials changed before submission')
+                sent = True
+            try:
+                result = self._request(CONTROL, {'userId': self._auth['userId'], 'vin': vin,
+                    'modelCode': model_code, 'pcode': pcode, 'command': command},
+                    key=self._auth['key'], before_send=mark_sent)
+                self._check_returned_user(result)
+                send_id = result.get('sendId')
+                _text(send_id, 'server sendId', 256)
+                if send_id == '0':
+                    raise ProtocolError('Jetour command has no server sendId')
+            except (TransportError, ProtocolError, ValueError):
+                if sent:
+                    raise CommandUncertain(pending) from None
+                raise
+            return CommandTicket(vin, send_id, 'jetour:' + action, platform=2)
+
+    def _require_vehicle(self, vin):
+        if not any(row['vin'] == vin for row in self.vehicles()):
+            raise AuthenticationError('Vehicle not present in current Jetour account')
+
+    def _read_vehicle(self, path, vin, *, extra=None, timeout=None):
+        vin = _vin(vin)
+        self._require_vehicle(vin)
+        result = self._request(path, {'userId': self._auth['userId'], 'vin': vin, **(extra or {})},
+                               key=self._auth['key'], timeout=timeout)
+        self._check_returned_user(result)
+        if result.get('vin', vin) != vin:
+            raise ProtocolError('Jetour response VIN mismatch')
+        return result
+
+    def command_result(self, ticket, *, timeout=None):
+        if not isinstance(ticket, CommandTicket) or ticket.platform != 2 or not ticket.action.startswith('jetour:'):
+            raise ValueError('Expected a Jetour command ticket')
+        _text(ticket.seq, 'server sendId', 256)
+        if ticket.seq == '0':
+            raise ValueError('Invalid Jetour sendId')
+        with self._lock:
+            value = self._read_vehicle(RESULT, ticket.vin, extra={'sendId': ticket.seq}, timeout=timeout)
+            if not isinstance(value.get('status'), str) or not value['status']:
+                raise ProtocolError('Jetour receipt missing status')
+            return stsp.receipt(value, ticket)
+
+    def wait_for_command(self, ticket, *, timeout=50, interval=3):
+        if type(timeout) not in (int, float) or type(interval) not in (int, float) or not 0 < timeout <= 600 or not 0 < interval <= 60:
+            raise ValueError('Invalid receipt deadline')
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CommandTimeout(ticket)
+            result = self.command_result(ticket, timeout=remaining)
+            if time.monotonic() >= deadline:
+                raise CommandTimeout(ticket)
+            if result.status in ('success', 'failed'):
+                return result
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))

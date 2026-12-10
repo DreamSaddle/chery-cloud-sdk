@@ -2,12 +2,15 @@
 declare(strict_types=1);
 namespace CheryVehicleSDK;
 
-/** Independent read-only adapter; supplied token and stable device ID, no login, SMS or controls. */
+/** Independent Jetour STSP adapter. Account login is provided by JetourAccountClient. */
 final class JetourStspClient {
     private const AUTH='/app-vehicle/v1/appKey/sdkAuth';
     private const VEHICLES='/app-btkey/v1/btKey/queryBindList';
     private const STATE='/app-vehicle/v2/appVehicle/queryVehStatusEV';
     private const PERMISSIONS='/app-vehicle/v1/appVehicle/getVehFuns';
+    private const SCENES='/app-vehicle/v1/appVehicle/getSceneControlTask';
+    private const CONTROL='/app-vehicle/v1/appVehicle/remoteControl';
+    private const RESULT='/app-vehicle/v1/appVehicle/remote/result';
     private Transport $http;
     private array $config;
     private \OpenSSLAsymmetricKey $publicKey;
@@ -41,16 +44,19 @@ final class JetourStspClient {
         $user=self::userId($value['userId']??null);self::credential($value['aesKey'],4096);
         $this->userId=$user;$this->key=substr(md5($value['aesKey']),8,16);
     }
-    private function request(string $path,array $body,?string $key):array {
-        if(!in_array($path,[self::AUTH,self::VEHICLES,self::STATE,self::PERMISSIONS],true)){throw new SdkException('Unsupported Jetour read route');}
+    private function request(string $path,array $body,?string $key,?callable $beforeSend=null,?float $timeout=null):array {
+        if(!in_array($path,[self::AUTH,self::VEHICLES,self::STATE,self::PERMISSIONS,self::SCENES,self::CONTROL,self::RESULT],true)){throw new SdkException('Unsupported Jetour route');}
+        if(in_array($path,[self::SCENES,self::CONTROL,self::RESULT],true)&&$key===null){throw new SdkException('Jetour authentication required');}
         $plain=Crypto::json($body);$app=$this->config['app_id'];
         $fields=['apiCode'=>$path,'appId'=>$app,'body'=>$plain,'randomstr'=>bin2hex(random_bytes(16)),
             'transationid'=>$app.date('YmdHis').sprintf('%08d',random_int(0,99999999)),'timestamp'=>(string)(int)floor(microtime(true)*1000)];
         $fields['sign']=STSP::sign($fields,$this->config['app_secret']);
         $fields['body']=base64_encode($key===null?STSP::rsaEncrypt($plain,$this->publicKey):STSP::aes($plain,$key));
+        $wire=Crypto::json($fields);
+        if($beforeSend!==null){$beforeSend();}
         $response=$this->http->request('POST',rtrim($this->config['base_url'],'/').$path,
             ['Content-Type'=>'application/json; charset=utf-8','User-Agent'=>'okhttp/4.12.0','Access_token'=>$this->sdkToken,
-             'tenantId'=>'jetour','channelCode'=>'jetour','channel_code'=>'jetour','X-BIZ-BRAND'=>'jetour'],Crypto::json($fields),$this->timeout);
+             'tenantId'=>'jetour','channelCode'=>'jetour','channel_code'=>'jetour','X-BIZ-BRAND'=>'jetour'],$wire,$timeout===null?$this->timeout:min($this->timeout,$timeout));
         if(!is_int($response['status']??null)||$response['status']<200||$response['status']>=300){throw new HttpException(is_int($response['status']??null)?$response['status']:0);}
         $raw=$response['body']??null;if(!is_string($raw)||strlen($raw)>8*1024*1024){throw new ProtocolException('Invalid Jetour response');}
         try{$env=json_decode($raw,true,512,JSON_THROW_ON_ERROR);}catch(\JsonException){throw new ProtocolException('Jetour response is not JSON');}
@@ -99,6 +105,50 @@ final class JetourStspClient {
         $this->bound($vin);$raw=$this->request(self::PERMISSIONS,['userId'=>$this->userId,'vin'=>$vin],$this->key);
         if(array_key_exists('vin',$raw)&&$raw['vin']!==$vin){throw new ProtocolException('Jetour permission VIN mismatch');}return $raw;
     });}
+    public static function fromSession(array $session,?Transport $transport=null,float $timeout=20,?array $config=null):self {
+        if(($session['version']??null)!==1||($session['provider']??null)!=='jetour'||!is_string($session['sdk_token']??null)||!is_string($session['device_id']??null)){throw new SdkException('Invalid Jetour session');}
+        return new self($session['sdk_token'],$session['device_id'],$transport,$timeout,$config);
+    }
+    public function scenes(string $vin):array {return $this->operation(fn():array=>$this->readVehicle(self::SCENES,$vin));}
+    private function readVehicle(string $path,string $vin,array $extra=[],?float $timeout=null):array {
+        $this->bound($vin);$result=$this->request($path,['userId'=>$this->userId,'vin'=>$vin]+$extra,$this->key,null,$timeout);
+        if(array_key_exists('vin',$result)&&$result['vin']!==$vin){throw new ProtocolException('Jetour response VIN mismatch');}return $result;
+    }
+    public function submitControl(string $vin,string $action,array $params,string $modelCode,string $pcode='',?callable $beforeSubmit=null):CommandTicket {
+        return $this->submitCommand($vin,STSP::command($action,$params),$modelCode,$pcode,$action,$beforeSubmit);
+    }
+    public function submitFeature(string $vin,string $feature,array $params,string $modelCode,string $pcode='',?callable $beforeSubmit=null):CommandTicket {
+        return $this->submitCommand($vin,STSPFeatures::command($feature,$params),$modelCode,$pcode,$feature,$beforeSubmit);
+    }
+    public function submitCommand(string $vin,array $command,string $modelCode,string $pcode='',string $action='command',?callable $beforeSubmit=null):CommandTicket {
+        self::vin($vin);self::credential($modelCode,128);self::credential($action,128);
+        if(strlen($pcode)>256){throw new SdkException('Invalid control credential');}$command=STSP::validateCommand($command);
+        return $this->operation(function()use($vin,$command,$modelCode,$pcode,$action,$beforeSubmit):CommandTicket{
+            $this->bound($vin);$pending=new CommandTicket($vin,'','jetour:'.$action,false,2);$sent=false;
+            $mark=function()use($beforeSubmit,$pending,&$sent):void{if($beforeSubmit!==null){$beforeSubmit($pending);}$sent=true;};
+            try{$ack=$this->request(self::CONTROL,['userId'=>$this->userId,'vin'=>$vin,'modelCode'=>$modelCode,'pcode'=>$pcode,'command'=>$command],$this->key,$mark);
+                $seq=$ack['sendId']??null;if(!is_string($seq)||$seq==='0'){throw new ProtocolException('Missing Jetour sendId');}self::credential($seq,256);
+            }catch(BusinessException $error){throw $error;}catch(\Throwable $error){if($sent){throw new CommandUncertainException($pending);}throw $error;}
+            return new CommandTicket($vin,$seq,$pending->action,true,2);
+        });
+    }
+    private function receipt(CommandTicket $ticket,?float $timeout=null):CommandResult {
+        if($ticket->platform!==2||!str_starts_with($ticket->action,'jetour:')||$ticket->seq==='0'){throw new SdkException('Expected Jetour ticket');}self::credential($ticket->seq,256);
+        $value=$this->readVehicle(self::RESULT,$ticket->vin,['sendId'=>$ticket->seq],$timeout);
+        if(!is_string($value['status']??null)||$value['status']===''||($value['sendId']??null)!==$ticket->seq){throw new ProtocolException('Jetour receipt mismatch');}return STSP::result($value,$ticket);
+    }
+    public function commandResult(CommandTicket $ticket):CommandResult {return $this->operation(fn():CommandResult=>$this->receipt($ticket));}
+    public function waitForCommand(CommandTicket $ticket,float $timeout=50,float $interval=3):CommandResult {
+        if(!is_finite($timeout)||!is_finite($interval)||$timeout<=0||$timeout>600||$interval<=0||$interval>60){throw new SdkException('Invalid receipt deadline');}
+        return $this->operation(function()use($ticket,$timeout,$interval):CommandResult{
+            $deadline=hrtime(true)/1e9+$timeout;
+            while(true){$remaining=$deadline-hrtime(true)/1e9;if($remaining<=0){throw new CommandTimeoutException($ticket);}
+                $result=$this->receipt($ticket,$remaining);$remaining=$deadline-hrtime(true)/1e9;
+                if($remaining<=0){throw new CommandTimeoutException($ticket);}if(in_array($result->status,['success','failed'],true)){return $result;}
+                usleep((int)(min($interval,$remaining)*1e6));
+            }
+        });
+    }
     /** Pure aliases: lockParameter must be bool; unlockStatus remains unknown. */
     public static function normalizeState(array $raw):array {
         $out=$raw;if(array_key_exists('doorLock',$raw)){$out['stspRawDoorLock']=$raw['doorLock'];}$out['doorLock']='0xFFFF';

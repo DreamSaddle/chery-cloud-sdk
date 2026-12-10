@@ -2,9 +2,9 @@ import Foundation
 import CommonCrypto
 import Security
 
-/// Read-only alternate Jetour STSP profile supplied by the user. Uses the bundled public profile
+/// Jetour STSP profile supplied by the user. Uses the bundled public profile
 /// with explicit Jetour channel headers; does not claim recovery of a different official iOS key.
-/// No login, SMS, key enrollment or physical-control operation is exposed.
+/// Account login is provided by JetourAccountClient.
 public actor JetourSTSPClient {
   private let configuration: JSON
   private let transport: any HTTPTransport
@@ -18,7 +18,7 @@ public actor JetourSTSPClient {
   public init(sdkToken: String, deviceId: String,
               transport: any HTTPTransport = URLSessionTransport(), timeout: TimeInterval = 20,
               configuration: JSON? = nil) throws {
-    guard Self.validCredential(sdkToken), Self.validCredential(deviceId), timeout > 0 else { throw CheryError.invalidInput }
+    guard Self.validCredential(sdkToken), Self.validCredential(deviceId), timeout.isFinite, timeout > 0, timeout <= 120 else { throw CheryError.invalidInput }
     let config = try configuration ?? STSP.settings()
     guard config["base_url"] == .string("https://jetour.mychery.com:86"),
           Self.validCredential(config["app_id"].text), Self.validCredential(config["app_secret"].text) else { throw CheryError.invalidInput }
@@ -65,6 +65,89 @@ public actor JetourSTSPClient {
     return result
   }
 
+  public static func fromSession(_ session: JSON, transport: any HTTPTransport = URLSessionTransport(),
+                                 configuration: JSON? = nil) throws -> JetourSTSPClient {
+    guard session["version"] == .number(1), session["provider"] == .string("jetour") else { throw CheryError.invalidInput }
+    return try JetourSTSPClient(sdkToken: session["sdk_token"].text, deviceId: session["device_id"].text,
+                               transport: transport, configuration: configuration)
+  }
+
+  public func scenes(vin: String) async throws -> JSON {
+    try begin(); defer { active = false }
+    try Self.checkVIN(vin)
+    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    let result = try await request(Self.scenesPath, body: .object(["userId": authenticated["userId"],
+      "vin": .string(vin)]), key: sessionKey())
+    guard result["vin"] == .null || result["vin"] == .string(vin) else { throw CheryError.protocolError }; return result
+  }
+
+  public func submitControl(vin: String, action: String, parameters: [String: JSON],
+                            modelCode: String, pcode: String = "",
+                            beforeSubmit: (@Sendable (CommandTicket) async throws -> Void)? = nil) async throws -> CommandTicket {
+    let body = try STSP.control(action, params: parameters)
+    guard let command = body["command"] else { throw CheryError.invalidInput }
+    return try await submitCommand(vin: vin, command: command, modelCode: modelCode, pcode: pcode,
+                                   action: action, beforeSubmit: beforeSubmit)
+  }
+
+  public func submitFeature(vin: String, feature: String, parameters: [String: JSON] = [:],
+                            modelCode: String, pcode: String = "",
+                            beforeSubmit: (@Sendable (CommandTicket) async throws -> Void)? = nil) async throws -> CommandTicket {
+    return try await submitCommand(vin: vin, command: STSPFeatures.command(feature, parameters: parameters),
+                                   modelCode: modelCode, pcode: pcode, action: feature, beforeSubmit: beforeSubmit)
+  }
+
+  public func submitCommand(vin: String, command: JSON, modelCode: String, pcode: String = "", action: String = "command",
+                            beforeSubmit: (@Sendable (CommandTicket) async throws -> Void)? = nil) async throws -> CommandTicket {
+    try Self.checkVIN(vin)
+    guard Self.validCredential(action) else { throw CheryError.invalidInput }
+    let outer = try STSP.rawBody(command, modelCode: modelCode, pcode: pcode)
+    try begin(); defer { active = false }
+    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    let pending = CommandTicket(vin: vin, seq: "", action: "jetour:" + action, accepted: false, platform: 2)
+    var body = outer
+    body["vin"] = .string(vin); body["userId"] = authenticated["userId"]
+    let wire = try Self.wire(path: Self.controlPath, body: .object(body), configuration: configuration, key: sessionKey())
+    if let beforeSubmit { try await beforeSubmit(pending) }
+    do {
+      let result = try await request(Self.controlPath, body: .object(body), key: sessionKey(), preparedWire: wire)
+      let sendId = try STSP.sendId(result, ticket: pending)
+      return CommandTicket(vin: vin, seq: sendId, action: pending.action, platform: 2)
+    } catch let error as STSPError { throw error }
+      catch { throw CheryError.uncertain(pending) }
+  }
+
+  public func commandResult(_ ticket: CommandTicket) async throws -> CommandResult {
+    try begin(); defer { active = false }
+    return try await receipt(ticket)
+  }
+  private func receipt(_ ticket: CommandTicket) async throws -> CommandResult {
+    guard ticket.platform == 2, ticket.action.hasPrefix("jetour:"), Self.validCredential(ticket.seq), ticket.seq != "0" else { throw CheryError.invalidInput }
+    try Self.checkVIN(ticket.vin)
+    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(ticket.vin) }) else { throw CheryError.authentication }
+    let value = try await request(Self.resultPath, body: .object(["userId": authenticated["userId"],
+      "vin": .string(ticket.vin), "sendId": .string(ticket.seq)]), key: sessionKey())
+    guard case .string(let status) = value["status"], !status.isEmpty else { throw CheryError.protocolError }
+    return try STSP.result(value, ticket: ticket)
+  }
+  public func waitForCommand(_ ticket: CommandTicket, timeout: TimeInterval = 50, interval: TimeInterval = 3) async throws -> CommandResult {
+    guard timeout.isFinite, interval.isFinite, timeout > 0, timeout <= 600, interval > 0, interval <= 60 else { throw CheryError.invalidInput }
+    try begin(); defer { active = false }
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    while ProcessInfo.processInfo.systemUptime < deadline {
+      try Task.checkCancellation()
+      let result = try await receipt(ticket)
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { throw CheryError.timeout(ticket) }
+      if result.status == "success" || result.status == "failed" { return result }
+      try await Task.sleep(nanoseconds: UInt64(min(interval, remaining) * 1_000_000_000))
+    }
+    throw CheryError.timeout(ticket)
+  }
+
+  private static let scenesPath = "/app-vehicle/v1/appVehicle/getSceneControlTask"
+  private static let controlPath = "/app-vehicle/v1/appVehicle/remoteControl"
+  private static let resultPath = "/app-vehicle/v1/appVehicle/remote/result"
   private static let authPath = "/app-vehicle/v1/appKey/sdkAuth"
   private static let listPath = "/app-btkey/v1/btKey/queryBindList"
   private static let statePath = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
@@ -118,7 +201,6 @@ public actor JetourSTSPClient {
         do { try checkVIN(vin) } catch { throw CheryError.protocolError }
         guard groupVINs.insert(vin).inserted else { throw CheryError.protocolError }
         if var saved = rows[vin] {
-          for (key,value) in row where saved[key] == nil && key != "jetourListSources" { saved[key] = value }
           var sources = saved["jetourListSources"]?.array ?? []
           if !sources.contains(.string(source)) { sources.append(.string(source)) }
           saved["jetourListSources"] = .array(sources); rows[vin] = saved
@@ -159,9 +241,9 @@ public actor JetourSTSPClient {
     return .object(value)
   }
 
-  private func request(_ path: String, body: JSON, key: Data?) async throws -> JSON {
-    guard [Self.authPath,Self.listPath,Self.statePath,Self.permissionsPath].contains(path) else { throw CheryError.unsupported }
-    let wire = try Self.wire(path: path,body: body,configuration: configuration,key: key)
+  private func request(_ path: String, body: JSON, key: Data?, preparedWire: JSON? = nil) async throws -> JSON {
+    guard [Self.authPath,Self.listPath,Self.statePath,Self.permissionsPath,Self.scenesPath,Self.controlPath,Self.resultPath].contains(path), path != Self.controlPath || key != nil else { throw CheryError.unsupported }
+    let wire = try preparedWire ?? Self.wire(path: path,body: body,configuration: configuration,key: key)
     let response = try await transport.request(method: "POST",url: URL(string: configuration["base_url"].text + path)!,
       headers: ["Content-Type":"application/json; charset=utf-8", "User-Agent":"okhttp/4.12.0",
         "Access_token":token,"tenantId":"jetour","channelCode":"jetour","channel_code":"jetour","X-BIZ-BRAND":"jetour"],

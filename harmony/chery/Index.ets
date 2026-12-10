@@ -22,3 +22,5 @@ export { CaptchaSolver, CaptchaTicket } from './src/main/ets/CaptchaSolver';
 export { CheryFeatures } from './src/main/ets/CheryFeatures';
 
 export { JetourSTSPClient, normalizeJetourSTSPState } from './src/main/ets/JetourSTSP';
+
+export { JetourAccountClient } from './src/main/ets/JetourAccount';

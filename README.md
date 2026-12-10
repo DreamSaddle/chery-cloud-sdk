@@ -1,8 +1,8 @@
 # Chery Cloud SDK / 奇瑞云端车辆 SDK
 
-面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.16.0**。
+面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.17.0**。
 
-本版将已有捷途适配同步到六端，使用宿主提供的捷途 SDK token 和稳定设备 ID。详情见[捷途接入](docs/jetour-stsp.md)及[版本说明](docs/release-v0.16.0.md)。
+本版补齐捷途六端密码/短信登录、会话恢复、车辆和车况、权限与场景、控制提交和回执轮询。使用稳定设备 ID，控制须显式提供本车 modelCode；新增流程已完成离线测试，捷途实车控制尚待验收。详情见[捷途接入](docs/jetour-stsp.md)及[版本说明](docs/release-v0.17.0.md)。
 
 众人拾柴火焰高。欢迎一起补协议、修问题、完善文档。如果这个项目对你有帮助，欢迎点个 **⭐ Star**，让更多有需要的人找到它。
 
@@ -63,7 +63,7 @@ chery-sdk permissions
 
 密码登录使用 `chery-sdk login`。多车账号需要明确选择车辆。验证码步骤需要按实际服务端要求完成；示例不会自动发送车控。
 
-Go 模块为 `github.com/q10283245/chery-cloud-sdk/go`，可使用 `go get github.com/q10283245/chery-cloud-sdk/go@v0.16.0`。Swift Package 的产品名保持 `CheryVehicleSDK`。其余端的包名、构建与示例见各自 README 和[原生 SDK 说明](docs/native-sdks.md)。目前以源码分发，不宣称已发布到 PyPI、Packagist、Maven Central 或 OHPM。
+Go 模块为 `github.com/q10283245/chery-cloud-sdk/go`，可使用 `go get github.com/q10283245/chery-cloud-sdk/go@v0.17.0`。Swift Package 的产品名保持 `CheryVehicleSDK`。其余端的包名、构建与示例见各自 README 和[原生 SDK 说明](docs/native-sdks.md)。目前以源码分发，不宣称已发布到 PyPI、Packagist、Maven Central 或 OHPM。
 
 ## 使用与授权边界
 

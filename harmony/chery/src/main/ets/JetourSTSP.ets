@@ -1,12 +1,10 @@
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { STSPFeatures } from './STSPFeatures';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { ProtocolCrypto as C, JsonObject, CheryError, HTTPTransport, NativeHTTPTransport, str, object } from './Protocol';
+import { ProtocolCrypto as C, JsonObject, CheryError, HTTPTransport, NativeHTTPTransport, CommandTicket, CommandResult, str, object } from './Protocol';
 import { StspConfig, StspCrypto } from './STSP';
 
-/**
- * Jetour's Java-compatible STSP profile. Accepts an existing SDK token; does not
- * log in, send SMS, provision Bluetooth keys, or expose remote control routes.
- * The original Chery STSP configuration and brand semantics remain unchanged.
- */
+/** Jetour STSP profile with normal account login, reads and explicit controls. */
 export class JetourSTSPClient {
   private config: StspConfig;
   private sdkToken: string;
@@ -15,6 +13,9 @@ export class JetourSTSPClient {
   private timeout: number;
   private auth: JsonObject = {};
   private active: boolean = false;
+  private static SCENES: string = '/app-vehicle/v1/appVehicle/getSceneControlTask';
+  private static CONTROL: string = '/app-vehicle/v1/appVehicle/remoteControl';
+  private static RESULT: string = '/app-vehicle/v1/appVehicle/remote/result';
   private static AUTH: string = '/app-vehicle/v1/appKey/sdkAuth';
   private static VEHICLES: string = '/app-btkey/v1/btKey/queryBindList';
   private static STATE: string = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
@@ -64,13 +65,15 @@ export class JetourSTSPClient {
     result['body'] = C.base64(aesKey === undefined ? await StspCrypto.rsa(C.bytes(plain), this.config.public_key_base64, false) : await StspCrypto.aes(C.bytes(plain), aesKey, false));
     return result;
   }
-  private async request(path: string, body: JsonObject, aesKey?: string): Promise<JsonObject> {
-    if (![JetourSTSPClient.AUTH, JetourSTSPClient.VEHICLES, JetourSTSPClient.STATE, JetourSTSPClient.PERMISSIONS].includes(path)) { throw new CheryError('unsupported'); }
+  private async request(path: string, body: JsonObject, aesKey?: string, beforeSend?: () => void, timeout: number = this.timeout): Promise<JsonObject> {
+    if (![JetourSTSPClient.AUTH, JetourSTSPClient.VEHICLES, JetourSTSPClient.STATE, JetourSTSPClient.PERMISSIONS, JetourSTSPClient.SCENES, JetourSTSPClient.CONTROL, JetourSTSPClient.RESULT].includes(path)) { throw new CheryError('unsupported'); }
+    if ([JetourSTSPClient.SCENES, JetourSTSPClient.CONTROL, JetourSTSPClient.RESULT].includes(path) && aesKey === undefined) { throw new CheryError('authentication'); }
     const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8',
       'User-Agent': 'okhttp/4.12.0', 'Access_token': this.sdkToken, 'tenantId': 'jetour',
       'channelCode': 'jetour', 'channel_code': 'jetour', 'X-BIZ-BRAND': 'jetour' };
     const wire = await this.envelope(path, body, aesKey);
-    const response = await this.transport.request('POST', this.config.base_url.replace(/\/+$/, '') + path, headers, JSON.stringify(wire), this.timeout);
+    if (beforeSend !== undefined) { beforeSend(); }
+    const response = await this.transport.request('POST', this.config.base_url.replace(/\/+$/, '') + path, headers, JSON.stringify(wire), Math.min(this.timeout, timeout));
     if (response.status !== 200) { throw new CheryError(response.status === 401 ? 'authentication' : 'http', response.status.toString()); }
     if (response.body.length > 2 * 1024 * 1024) { throw new CheryError('protocol'); }
     let value: JsonObject;
@@ -79,6 +82,67 @@ export class JetourSTSPClient {
     if (apiCode !== undefined && (typeof apiCode !== 'string' || (apiCode !== path && apiCode !== '/jetour.mychery.com:86' + path))) { throw new CheryError('protocol'); }
     try { return await StspCrypto.response(value, this.config, aesKey); }
     catch (error) { if (error instanceof CheryError) { throw error; } throw new CheryError('protocol'); }
+  }
+  static fromSession(config: StspConfig, session: JsonObject, transport: HTTPTransport = new NativeHTTPTransport(), timeout: number = 20000): JetourSTSPClient {
+    if (session['version'] !== 1 || session['provider'] !== 'jetour' || typeof session['sdk_token'] !== 'string' || typeof session['device_id'] !== 'string') { throw new CheryError('invalidInput'); }
+    return new JetourSTSPClient(config, session['sdk_token'] as string, session['device_id'] as string, transport, timeout);
+  }
+  private async readVehicle(path: string, vin: string, extra: JsonObject = {}, timeout: number = this.timeout): Promise<JsonObject> {
+    await this.requireVehicle(vin);
+    const body: JsonObject = { 'userId': this.auth['userId'], 'vin': vin };
+    Object.keys(extra).forEach((key: string) => { body[key] = extra[key]; });
+    const result = await this.request(path, body, str(this.auth['aesKey']), undefined, timeout);
+    this.checkReturnedUser(result);
+    if (result['vin'] !== undefined && result['vin'] !== vin) { throw new CheryError('protocol'); } return result;
+  }
+  async scenes(vin: string): Promise<JsonObject> {
+    this.begin(); try { return await this.readVehicle(JetourSTSPClient.SCENES, vin); } finally { this.active = false; }
+  }
+  async submitControl(vin: string, action: string, params: JsonObject, modelCode: string, pcode: string = '', beforeSubmit?: (ticket: CommandTicket) => void): Promise<CommandTicket> {
+    return this.submitCommand(vin, StspCrypto.controlCommand(action, params), modelCode, pcode, action, beforeSubmit);
+  }
+  async submitFeature(vin: string, feature: string, params: JsonObject, modelCode: string, pcode: string = '', beforeSubmit?: (ticket: CommandTicket) => void): Promise<CommandTicket> {
+    return this.submitCommand(vin, STSPFeatures.command(feature, params), modelCode, pcode, feature, beforeSubmit);
+  }
+  async submitCommand(vin: string, command: JsonObject, modelCode: string, pcode: string = '', action: string = 'command', beforeSubmit?: (ticket: CommandTicket) => void): Promise<CommandTicket> {
+    JetourSTSPClient.vin(vin);
+    if (!/^[\x21-\x7e]{1,128}$/.test(modelCode) || typeof pcode !== 'string' || pcode.length > 256 || !/^[\x21-\x7e]{1,128}$/.test(action)) { throw new CheryError('invalidInput'); }
+    const copy = StspCrypto.validateCommand(command); if (JSON.stringify(copy).length > 16384) { throw new CheryError('invalidInput'); }
+    this.begin(); try {
+      await this.requireVehicle(vin);
+      const pending = new CommandTicket(vin, '', 'jetour:' + action, false, 2); let sent = false;
+      const mark = (): void => { if (beforeSubmit !== undefined) { beforeSubmit(new CommandTicket(vin, '', 'jetour:' + action, false, 2)); } sent = true; };
+      try {
+        const result = await this.request(JetourSTSPClient.CONTROL, { 'userId': this.auth['userId'], 'vin': vin, 'modelCode': modelCode, 'pcode': pcode, 'command': copy }, str(this.auth['aesKey']), mark);
+        this.checkReturnedUser(result);
+        if (typeof result['sendId'] !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(result['sendId'] as string) || result['sendId'] === '0') { throw new CheryError('protocol'); }
+        return new CommandTicket(vin, result['sendId'] as string, pending.action, true, 2);
+      } catch (e) { const error = e as CheryError; if (sent && error.kind !== 'business') { throw new CheryError('uncertain', '', pending); } throw error; }
+    } finally { this.active = false; }
+  }
+  private async receipt(ticket: CommandTicket, timeout: number = this.timeout): Promise<CommandResult> {
+    if (ticket.platform !== 2 || !ticket.action.startsWith('jetour:') || !/^[\x21-\x7e]{1,256}$/.test(ticket.seq) || ticket.seq === '0') { throw new CheryError('invalidInput'); }
+    const result = await this.readVehicle(JetourSTSPClient.RESULT, ticket.vin, { 'sendId': ticket.seq }, timeout);
+    if (result['sendId'] !== ticket.seq || typeof result['status'] !== 'string' || !str(result['status'])) { throw new CheryError('protocol'); }
+    const status = str(result['status']); const message = str(result['failedReason']);
+    if (['CMD_SUCCEED','CMD_START_SUCCEED'].includes(status)) { return new CommandResult('success', status, [], message); }
+    if (status === 'CMD_PROCESSING') { return new CommandResult('pending', status, [], message); }
+    return new CommandResult('failed', status, message ? [message] : [], message);
+  }
+  async commandResult(ticket: CommandTicket): Promise<CommandResult> { this.begin(); try { return await this.receipt(ticket); } finally { this.active = false; } }
+  async waitForCommand(ticket: CommandTicket, timeout: number = 50000, interval: number = 3000): Promise<CommandResult> {
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 600000 || !Number.isFinite(interval) || interval <= 0 || interval > 60000) { throw new CheryError('invalidInput'); }
+    this.begin(); try {
+      const deadline = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false) + timeout;
+      while (true) {
+        let remaining = deadline - systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false);
+        if (remaining <= 0) { throw new CheryError('timeout', '', ticket); }
+        const result = await this.receipt(ticket, remaining); remaining = deadline - systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false);
+        if (remaining <= 0) { throw new CheryError('timeout', '', ticket); }
+        if (result.status === 'success' || result.status === 'failed') { return result; }
+        await new Promise<void>((resolve: () => void) => { setTimeout(resolve, Math.min(interval, remaining)); });
+      }
+    } finally { this.active = false; }
   }
   private async ensureAuth(): Promise<void> {
     if (Object.keys(this.auth).length !== 0) { return; }

@@ -38,7 +38,7 @@ type JetourSTSPOptions struct {
 	Timeout time.Duration
 }
 
-// JetourSTSPClient is a separate, read-only STSP adapter. Constructors do not log in,
+// JetourSTSPClient is a separate Jetour STSP adapter. Constructors do not log in,
 // send SMS, register keys or contact the service. The caller supplies an existing SDK token.
 // Operations are serialized; no POST retry or fallback to another brand is performed.
 type JetourSTSPClient struct {
@@ -144,8 +144,8 @@ func (c *JetourSTSPClient) authenticate(ctx context.Context) error {
 	c.userID = user
 	return nil
 }
-func (c *JetourSTSPClient) request(ctx context.Context, path string, body map[string]any, key []byte) (map[string]any, error) {
-	if path != jetourSTSPAuth && path != jetourSTSPVehicles && path != jetourSTSPState && path != jetourSTSPPermissions {
+func (c *JetourSTSPClient) request(ctx context.Context, path string, body map[string]any, key []byte, beforeSend ...func() error) (map[string]any, error) {
+	if (path != jetourSTSPAuth && path != jetourSTSPVehicles && path != jetourSTSPState && path != jetourSTSPPermissions && path != jetourSTSPScenes && path != jetourSTSPControl && path != jetourSTSPResult) || ((path == jetourSTSPControl || path == jetourSTSPResult || path == jetourSTSPScenes) && len(key) == 0) {
 		return nil, fmt.Errorf("unsupported Jetour read route")
 	}
 	plain, e := compact(body)
@@ -177,6 +177,11 @@ func (c *JetourSTSPClient) request(ctx context.Context, path string, body map[st
 	wire, e := compact(fields)
 	if e != nil {
 		return nil, e
+	}
+	if path == jetourSTSPControl && len(beforeSend) > 0 {
+		if e := beforeSend[0](); e != nil {
+			return nil, e
+		}
 	}
 	response, e := c.http.request(ctx, "POST", strings.TrimRight(c.cfg.Base, "/")+path, map[string]string{"Content-Type": "application/json; charset=utf-8", "User-Agent": "okhttp/4.12.0", "Access_token": c.token, "tenantId": "jetour", "channelCode": "jetour", "channel_code": "jetour", "X-BIZ-BRAND": "jetour"}, wire)
 	if e != nil {
