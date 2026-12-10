@@ -1,0 +1,179 @@
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { ProtocolCrypto as C, JsonObject, CheryError, HTTPTransport, NativeHTTPTransport, str, object } from './Protocol';
+import { StspConfig, StspCrypto } from './STSP';
+
+/**
+ * Jetour's Java-compatible STSP profile. Accepts an existing SDK token; does not
+ * log in, send SMS, provision Bluetooth keys, or expose remote control routes.
+ * The original Chery STSP configuration and brand semantics remain unchanged.
+ */
+export class JetourSTSPClient {
+  private config: StspConfig;
+  private sdkToken: string;
+  private deviceId: string;
+  private transport: HTTPTransport;
+  private timeout: number;
+  private auth: JsonObject = {};
+  private active: boolean = false;
+  private static AUTH: string = '/app-vehicle/v1/appKey/sdkAuth';
+  private static VEHICLES: string = '/app-btkey/v1/btKey/queryBindList';
+  private static STATE: string = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  private static PERMISSIONS: string = '/app-vehicle/v1/appVehicle/getVehFuns';
+
+  constructor(config: StspConfig, sdkToken: string, deviceId: string,
+    transport: HTTPTransport = new NativeHTTPTransport(), timeout: number = 20000) {
+    JetourSTSPClient.credentials(sdkToken, deviceId);
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 120000) { throw new CheryError('invalidInput'); }
+    this.config = StspConfig.fromJson(JSON.stringify(config));
+    this.sdkToken = sdkToken; this.deviceId = deviceId; this.transport = transport; this.timeout = timeout;
+  }
+  toString(): string { return 'JetourSTSPClient(<redacted>)'; }
+  private static credentials(sdkToken: string, deviceId: string): void {
+    if (!/^[\x21-\x7e]{1,8192}$/.test(sdkToken) || !/^[\x21-\x7e]{1,256}$/.test(deviceId)) { throw new CheryError('invalidInput'); }
+  }
+  private static vin(vin: string): void {
+    if (!/^[A-HJ-NPR-Z0-9]{17}$/.test(vin)) { throw new CheryError('invalidInput'); }
+  }
+  private static identifier(value: Object | null | undefined): string {
+    if (typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u0020\u007f]/.test(value)) { return value; }
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) { return value.toString(); }
+    throw new CheryError('protocol');
+  }
+  private begin(): void { if (this.active) { throw new CheryError('busy'); } this.active = true; }
+  /** Updating either identity component retires all derived session state. No HTTP is sent. */
+  updateCredentials(sdkToken: string, deviceId: string): void {
+    this.begin(); try {
+      JetourSTSPClient.credentials(sdkToken, deviceId);
+      if (sdkToken !== this.sdkToken || deviceId !== this.deviceId) { this.auth = {}; }
+      this.sdkToken = sdkToken; this.deviceId = deviceId;
+    } finally { this.active = false; }
+  }
+  private async envelope(path: string, body: JsonObject, aesKey?: string): Promise<JsonObject> {
+    const date = new Date(); const p = (n: number): string => n.toString().padStart(2, '0');
+    const time = date.getFullYear().toString() + p(date.getMonth() + 1) + p(date.getDate()) + p(date.getHours()) + p(date.getMinutes()) + p(date.getSeconds());
+    const bytes = (await cryptoFramework.createRandom().generateRandom(24)).data;
+    let nonce = ''; let suffix = '';
+    for (let i = 0; i < 16; i++) { nonce += bytes[i].toString(16).padStart(2, '0'); }
+    for (let i = 16; i < 24; i++) { suffix += (bytes[i] % 10).toString(); }
+    const plain = JSON.stringify(body);
+    const result: JsonObject = { 'apiCode': path, 'appId': this.config.app_id, 'body': plain,
+      'randomstr': nonce, 'transationid': this.config.app_id + time + suffix, 'timestamp': Date.now().toString() };
+    let canonical = '';
+    Object.keys(result).sort().forEach((key: string) => { canonical += key + '=' + str(result[key]).trim() + '&'; });
+    result['sign'] = C.base64(await StspCrypto.digest('SHA256', canonical + 'secretKey=' + this.config.app_secret)).toUpperCase();
+    result['body'] = C.base64(aesKey === undefined ? await StspCrypto.rsa(C.bytes(plain), this.config.public_key_base64, false) : await StspCrypto.aes(C.bytes(plain), aesKey, false));
+    return result;
+  }
+  private async request(path: string, body: JsonObject, aesKey?: string): Promise<JsonObject> {
+    if (![JetourSTSPClient.AUTH, JetourSTSPClient.VEHICLES, JetourSTSPClient.STATE, JetourSTSPClient.PERMISSIONS].includes(path)) { throw new CheryError('unsupported'); }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8',
+      'User-Agent': 'okhttp/4.12.0', 'Access_token': this.sdkToken, 'tenantId': 'jetour',
+      'channelCode': 'jetour', 'channel_code': 'jetour', 'X-BIZ-BRAND': 'jetour' };
+    const wire = await this.envelope(path, body, aesKey);
+    const response = await this.transport.request('POST', this.config.base_url.replace(/\/+$/, '') + path, headers, JSON.stringify(wire), this.timeout);
+    if (response.status !== 200) { throw new CheryError(response.status === 401 ? 'authentication' : 'http', response.status.toString()); }
+    if (response.body.length > 2 * 1024 * 1024) { throw new CheryError('protocol'); }
+    let value: JsonObject;
+    try { value = object(JSON.parse(response.body) as Object); } catch (_) { throw new CheryError('protocol'); }
+    const apiCode = value['apiCode'];
+    if (apiCode !== undefined && (typeof apiCode !== 'string' || (apiCode !== path && apiCode !== '/jetour.mychery.com:86' + path))) { throw new CheryError('protocol'); }
+    try { return await StspCrypto.response(value, this.config, aesKey); }
+    catch (error) { if (error instanceof CheryError) { throw error; } throw new CheryError('protocol'); }
+  }
+  private async ensureAuth(): Promise<void> {
+    if (Object.keys(this.auth).length !== 0) { return; }
+    const hash = await StspCrypto.digest('MD5', this.deviceId); let phoneSn = '';
+    hash.forEach((b: number) => { phoneSn += b.toString(16).padStart(2, '0'); });
+    const auth = await this.request(JetourSTSPClient.AUTH, { 'userId': '', 'phoneSn': phoneSn,
+      'osType': 'ANDROID', 'osVersion': '33', 'deviceToken': '' });
+    const user = JetourSTSPClient.identifier(auth['userId']); const key = auth['aesKey'];
+    if (typeof key !== 'string' || key.length === 0 || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) { throw new CheryError('protocol'); }
+    this.auth = { 'userId': user, 'aesKey': key };
+  }
+  /** Returns only the authenticated user ID; session keys are not exported. */
+  async authenticate(): Promise<string> {
+    this.begin(); try { await this.ensureAuth(); return str(this.auth['userId']); }
+    finally { this.active = false; }
+  }
+  private checkReturnedUser(value: JsonObject): void {
+    if (value['userId'] !== undefined && JetourSTSPClient.identifier(value['userId']) !== str(this.auth['userId'])) { throw new CheryError('protocol'); }
+  }
+  private async loadVehicles(): Promise<JsonObject[]> {
+    await this.ensureAuth();
+    const payload = await this.request(JetourSTSPClient.VEHICLES,
+      { 'brandCode': 'JETOUR', 'userId': this.auth['userId'] }, str(this.auth['aesKey']));
+    this.checkReturnedUser(payload);
+    return JetourSTSPClient.mergeVehicles(payload);
+  }
+  static mergeVehicles(payload: JsonObject): JsonObject[] {
+    const groups: string[] = ['bindDtos', 'grantDtos']; const labels: string[] = ['bound', 'granted'];
+    const out: JsonObject[] = []; const indexes: Record<string, number> = {}; let count = 0;
+    groups.forEach((group: string, groupIndex: number) => {
+      const rows = payload[group]; if (!Array.isArray(rows)) { throw new CheryError('protocol'); }
+      const seen: string[] = [];
+      (rows as Object[]).forEach((item: Object) => {
+        count++; if (count > 4096) { throw new CheryError('protocol'); }
+        const row = object(item); const vin = row['vin'];
+        if (typeof vin !== 'string') { throw new CheryError('protocol'); }
+        try { JetourSTSPClient.vin(vin); } catch (_) { throw new CheryError('protocol'); }
+        if (seen.includes(vin)) { throw new CheryError('protocol'); } seen.push(vin);
+        const index = indexes[vin];
+        if (index !== undefined) {
+          const sources = out[index]['jetourListSources'] as string[]; sources.push(labels[groupIndex]);
+        } else {
+          const copy = object(JSON.parse(JSON.stringify(row)) as Object);
+          copy['jetourListSources'] = [labels[groupIndex]]; indexes[vin] = out.length; out.push(copy);
+        }
+      });
+    });
+    return out;
+  }
+  async vehicles(): Promise<JsonObject[]> {
+    this.begin(); try { return await this.loadVehicles(); } finally { this.active = false; }
+  }
+  private async requireVehicle(vin: string): Promise<void> {
+    JetourSTSPClient.vin(vin);
+    const rows = await this.loadVehicles();
+    if (!rows.some((row: JsonObject) => row['vin'] === vin)) { throw new CheryError('authentication', 'vehicleNotAuthorized'); }
+  }
+  async state(vin: string): Promise<JsonObject> {
+    this.begin(); try {
+      await this.requireVehicle(vin);
+      const raw = await this.request(JetourSTSPClient.STATE, { 'userId': this.auth['userId'], 'vin': vin }, str(this.auth['aesKey']));
+      this.checkReturnedUser(raw);
+      if (raw['vin'] !== vin) { throw new CheryError('protocol'); }
+      return normalizeJetourSTSPState(raw);
+    } finally { this.active = false; }
+  }
+  async permissions(vin: string): Promise<JsonObject> {
+    this.begin(); try {
+      await this.requireVehicle(vin);
+      const raw = await this.request(JetourSTSPClient.PERMISSIONS, { 'userId': this.auth['userId'], 'vin': vin }, str(this.auth['aesKey']));
+      this.checkReturnedUser(raw);
+      if (raw['vin'] !== undefined && raw['vin'] !== vin) { throw new CheryError('protocol'); }
+      return raw;
+    } finally { this.active = false; }
+  }
+}
+
+/** Pure snapshot interpretation from the Jetour contract, not Chery doorLock enums. */
+export function normalizeJetourSTSPState(raw: JsonObject): JsonObject {
+  const copy = object(JSON.parse(JSON.stringify(raw)) as Object); const out: JsonObject = {};
+  Object.keys(copy).forEach((key: string) => { if (key !== 'latitude' && key !== 'longitude') { out[key] = copy[key]; } });
+  if (copy['doorLock'] !== undefined) { out['stspRawDoorLock'] = copy['doorLock']; }
+  out['doorLock'] = copy['lockParameter'] === true ? '0' : copy['lockParameter'] === false ? '1' : '0xFFFF';
+  const doors: Record<string, string> = { 'lfbfDoor': 'frontLeftDoor', 'rhbfDoor': 'frontRightDoor', 'lrbfDoor': 'backLeftDoor', 'rrbfDoor': 'backRightDoor' };
+  Object.keys(doors).forEach((key: string) => {
+    const value = copy[key];
+    out[doors[key]] = value === '0' || value === '1' || (typeof value === 'number' && (value === 0 || value === 1)) ? value : '0xFFFF';
+  });
+  if (copy['trunkDoor'] !== undefined) {
+    out['stspRawTrunkDoor'] = copy['trunkDoor'];
+    out['trunkDoor'] = copy['trunkDoor'] === '1' || copy['trunkDoor'] === 1 ? '1' : copy['trunkDoor'] === '2' || copy['trunkDoor'] === 2 ? '0' : '0xFFFF';
+  }
+  if (copy['soc'] !== undefined) { out['electricitySurplus'] = copy['soc']; }
+  if (copy['electricEnduranceMileage'] !== undefined) { out['electricitymileage'] = copy['electricEnduranceMileage']; }
+  if (copy['latitude'] !== undefined) { out['lat'] = copy['latitude']; }
+  if (copy['longitude'] !== undefined) { out['lon'] = copy['longitude']; }
+  return out;
+}

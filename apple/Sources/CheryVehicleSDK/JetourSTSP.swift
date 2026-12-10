@@ -1,0 +1,266 @@
+import Foundation
+import CommonCrypto
+import Security
+
+/// Read-only alternate Jetour STSP profile supplied by the user. Uses the bundled public profile
+/// with explicit Jetour channel headers; does not claim recovery of a different official iOS key.
+/// No login, SMS, key enrollment or physical-control operation is exposed.
+public actor JetourSTSPClient {
+  private let configuration: JSON
+  private let transport: any HTTPTransport
+  private let timeout: TimeInterval
+  private var token: String
+  private var device: String
+  private var authenticated: JSON = .null
+  private var discovered: [JSON] = []
+  private var active = false
+
+  public init(sdkToken: String, deviceId: String,
+              transport: any HTTPTransport = URLSessionTransport(), timeout: TimeInterval = 20,
+              configuration: JSON? = nil) throws {
+    guard Self.validCredential(sdkToken), Self.validCredential(deviceId), timeout > 0 else { throw CheryError.invalidInput }
+    let config = try configuration ?? STSP.settings()
+    guard config["base_url"] == .string("https://jetour.mychery.com:86"),
+          Self.validCredential(config["app_id"].text), Self.validCredential(config["app_secret"].text) else { throw CheryError.invalidInput }
+    _ = try STSP.publicKey(config)
+    self.configuration = config; self.transport = transport; self.timeout = timeout
+    self.token = sdkToken; self.device = deviceId
+  }
+
+  /// Replacing either credential retires both authentication and discovery caches.
+  public func updateCredentials(sdkToken: String, deviceId: String) throws {
+    try begin(); defer { active = false }
+    guard Self.validCredential(sdkToken), Self.validCredential(deviceId) else { throw CheryError.invalidInput }
+    token = sdkToken; device = deviceId; authenticated = .null; discovered = []
+  }
+
+  /// Does not expose session AES material. Construction itself never sends this request.
+  public func sdkAuth() async throws -> JSON {
+    try begin(); defer { active = false }
+    try await ensureAuthentication()
+    return .object(["userId": authenticated["userId"]])
+  }
+
+  /// Native discovery merges both bound and granted lists; source labels are not permissions.
+  public func vehicles() async throws -> [JSON] {
+    try begin(); defer { active = false }
+    return try await fetchVehicles()
+  }
+
+  public func state(vin: String) async throws -> JSON {
+    try begin(); defer { active = false }
+    try Self.checkVIN(vin)
+    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    return try Self.normalizeState(await request(Self.statePath,
+      body: .object(["userId": authenticated["userId"], "vin": .string(vin)]), key: sessionKey()), vin: vin)
+  }
+
+  public func permissions(vin: String) async throws -> JSON {
+    try begin(); defer { active = false }
+    try Self.checkVIN(vin)
+    guard try await fetchVehicles().contains(where: { $0["vin"] == .string(vin) }) else { throw CheryError.authentication }
+    let result = try await request(Self.permissionsPath,
+      body: .object(["userId": authenticated["userId"], "vin": .string(vin)]), key: sessionKey())
+    guard result.object != nil, result["vin"] == .null || result["vin"] == .string(vin) else { throw CheryError.protocolError }
+    return result
+  }
+
+  private static let authPath = "/app-vehicle/v1/appKey/sdkAuth"
+  private static let listPath = "/app-btkey/v1/btKey/queryBindList"
+  private static let statePath = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
+  private static let permissionsPath = "/app-vehicle/v1/appVehicle/getVehFuns"
+  private func begin() throws { guard !active else { throw CheryError.busy }; active = true }
+  private static func validCredential(_ value: String) -> Bool {
+    !value.isEmpty && value.utf8.count <= 8192 && !value.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 })
+  }
+  private static func checkVIN(_ value: String) throws {
+    guard value.utf8.count == 17, value.range(of: "^[A-HJ-NPR-Z0-9]{17}$", options: .regularExpression) != nil else { throw CheryError.invalidInput }
+  }
+  private static func md5(_ text: String) -> String {
+    let bytes = Data(text.utf8); var digest = [UInt8](repeating: 0,count:16)
+    _ = bytes.withUnsafeBytes { CC_MD5($0.baseAddress,CC_LONG(bytes.count),&digest) }
+    return digest.map { String(format: "%02x",$0) }.joined()
+  }
+  private func sessionKey() throws -> Data {
+    guard case .string(let value) = authenticated["aesKey"], !value.isEmpty else { throw CheryError.authentication }
+    return STSP.aesKey(value)
+  }
+  private func ensureAuthentication() async throws {
+    if authenticated.object != nil { return }
+    let result = try await request(Self.authPath, body: .object([
+      "userId": .string(""), "phoneSn": .string(Self.md5(device)), "osType": .string("ANDROID"),
+      "osVersion": .string("33"), "deviceToken": .string("")]), key: nil)
+    guard var fields = result.object,
+          case .string(let aes) = result["aesKey"], Self.validCredential(aes) else { throw CheryError.protocolError }
+    fields["userId"] = .string(try Self.normalizeUserID(result["userId"]))
+    authenticated = .object(fields)
+  }
+  private func fetchVehicles() async throws -> [JSON] {
+    discovered = []
+    try await ensureAuthentication()
+    let raw = try await request(Self.listPath,
+      body: .object(["brandCode": .string("JETOUR"), "userId": authenticated["userId"]]), key: sessionKey())
+    let merged = try Self.mergeVehicles(raw)
+    discovered = merged
+    return merged
+  }
+
+  static func mergeVehicles(_ raw: JSON) throws -> [JSON] {
+    guard let object = raw.object, object["bindDtos"] != nil || object["grantDtos"] != nil else { throw CheryError.protocolError }
+    var rows: [String: [String: JSON]] = [:], order: [String] = []
+    for (field, source) in [("bindDtos","bound"),("grantDtos","granted")] {
+      var groupVINs = Set<String>()
+      let entries: [JSON]
+      if raw[field] == .null { entries = [] }
+      else { guard let array = raw[field].array, array.count <= 4096 else { throw CheryError.protocolError }; entries = array }
+      for item in entries {
+        guard var row = item.object, case .string(let vin) = row["vin"] else { throw CheryError.protocolError }
+        do { try checkVIN(vin) } catch { throw CheryError.protocolError }
+        guard groupVINs.insert(vin).inserted else { throw CheryError.protocolError }
+        if var saved = rows[vin] {
+          for (key,value) in row where saved[key] == nil && key != "jetourListSources" { saved[key] = value }
+          var sources = saved["jetourListSources"]?.array ?? []
+          if !sources.contains(.string(source)) { sources.append(.string(source)) }
+          saved["jetourListSources"] = .array(sources); rows[vin] = saved
+        } else {
+          row["jetourListSources"] = .array([.string(source)]); rows[vin] = row; order.append(vin)
+        }
+      }
+    }
+    return order.compactMap { rows[$0].map(JSON.object) }
+  }
+
+  /// Jetour-specific boolean lockParameter contract; never applies Chery doorLock enums.
+  static func normalizeState(_ raw: JSON, vin: String) throws -> JSON {
+    guard var value = raw.object, raw["vin"] == .string(vin) else { throw CheryError.protocolError }
+    if let original = value["doorLock"] { value["stspRawDoorLock"] = original }
+    switch raw["lockParameter"] {
+    case .bool(true): value["doorLock"] = .string("0")
+    case .bool(false): value["doorLock"] = .string("1")
+    default: value["doorLock"] = .string("0xFFFF")
+    }
+    for (source,target) in [("lfbfDoor","frontLeftDoor"),("rhbfDoor","frontRightDoor"),
+      ("lrbfDoor","backLeftDoor"),("rrbfDoor","backRightDoor")] {
+      switch raw[source] {
+      case .number(let n) where n == 0 || n == 1: value[target] = .number(n)
+      case .string(let s) where s == "0" || s == "1": value[target] = .string(s)
+      default: value[target] = .string("0xFFFF")
+      }
+    }
+    for (source,target) in [("soc","electricitySurplus"),("electricEnduranceMileage","electricitymileage"),
+      ("latitude","lat"),("longitude","lon")] {
+      if let item = value[source] { value[target] = item }
+    }
+    if let trunk = value["trunkDoor"] {
+      value["stspRawTrunkDoor"] = trunk
+      value["trunkDoor"] = .string(trunk.text == "1" ? "1" : trunk.text == "2" ? "0":"0xFFFF")
+    }
+    value.removeValue(forKey: "latitude"); value.removeValue(forKey: "longitude")
+    return .object(value)
+  }
+
+  private func request(_ path: String, body: JSON, key: Data?) async throws -> JSON {
+    guard [Self.authPath,Self.listPath,Self.statePath,Self.permissionsPath].contains(path) else { throw CheryError.unsupported }
+    let wire = try Self.wire(path: path,body: body,configuration: configuration,key: key)
+    let response = try await transport.request(method: "POST",url: URL(string: configuration["base_url"].text + path)!,
+      headers: ["Content-Type":"application/json; charset=utf-8", "User-Agent":"okhttp/4.12.0",
+        "Access_token":token,"tenantId":"jetour","channelCode":"jetour","channel_code":"jetour","X-BIZ-BRAND":"jetour"],
+      body: try wire.compact(),timeout:timeout)
+    if response.status == 401 { authenticated = .null; discovered = []; throw CheryError.authentication }
+    guard (200...299).contains(response.status) else { throw CheryError.http(response.status) }
+    guard response.body.utf8.count <= 2_000_000 else { throw CheryError.protocolError }
+    let envelope = try JSON.parse(response.body)
+    guard envelope.object != nil, envelope["status"] == .string("SUCCEED"), envelope["errorCode"].text == "200" else {
+      throw STSPError(code:envelope["errorCode"].text,serverMessage:envelope["errorMessage"].text,extMessage:envelope["extMessage"].text)
+    }
+    if envelope["apiCode"] != .null {
+      guard case .string(let code) = envelope["apiCode"], [path,"/jetour.mychery.com:86"+path].contains(code) else { throw CheryError.protocolError }
+    }
+    guard case .string(let encoded) = envelope["body"], let raw = STSP.base64(encoded), !raw.isEmpty,
+          raw.count <= 1_048_576 else { throw CheryError.protocolError }
+    let result: JSON
+    if let key {
+      let clear = try STSP.aes(raw,key:key,encrypt:false)
+      guard let text = String(data:clear,encoding:.utf8) else { throw CheryError.protocolError }
+      result = try JSON.parse(text)
+    } else { result = try Self.recoverAuthentication(raw,configuration:configuration) }
+    guard let fields = result.object else { throw CheryError.protocolError }
+    if key != nil, fields["userId"] != nil {
+      guard try Self.normalizeUserID(result["userId"]) == authenticated["userId"].text else { throw CheryError.protocolError }
+    }
+    return result
+  }
+
+  static func normalizeUserID(_ value: JSON) throws -> String {
+    switch value {
+    case .string(let text):
+      guard !text.isEmpty, text.utf8.count <= 128, text.unicodeScalars.allSatisfy({ (33...126).contains($0.value) }) else { throw CheryError.protocolError }
+      return text
+    case .number(let n):
+      guard n.isFinite, n >= 0, n <= 9_007_199_254_740_991, n.rounded() == n else { throw CheryError.protocolError }
+      return String(format:"%.0f",locale:Locale(identifier:"en_US_POSIX"),n)
+    default: throw CheryError.protocolError
+    }
+  }
+
+  static func signature(_ fields: [String: String], secret: String) -> String {
+    let canonical = fields.keys.sorted().map { $0 + "=" + fields[$0]!.trimmingCharacters(in:.whitespacesAndNewlines) + "&" }.joined() + "secretKey=" + secret
+    let data = Data(canonical.utf8); var digest = [UInt8](repeating:0,count:32)
+    _ = data.withUnsafeBytes { CC_SHA256($0.baseAddress,CC_LONG(data.count),&digest) }
+    return Data(digest).base64EncodedString().uppercased()
+  }
+  private static func wire(path: String, body: JSON, configuration: JSON, key: Data?) throws -> JSON {
+    let plain = try body.compact(), app = configuration["app_id"].text
+    var nonce = [UInt8](repeating:0,count:16)
+    guard SecRandomCopyBytes(kSecRandomDefault,nonce.count,&nonce) == errSecSuccess else { throw CheryError.protocolError }
+    let clock = DateFormatter(); clock.locale = Locale(identifier:"en_US_POSIX"); clock.dateFormat = "yyyyMMddHHmmss"
+    let fields: [String:String] = ["apiCode":path,"appId":app,"body":plain,
+      "randomstr":nonce.map { String(format:"%02x",$0) }.joined(),
+      "transationid":app + clock.string(from:Date()) + String(format:"%08d",locale:Locale(identifier:"en_US_POSIX"),Int.random(in:0..<100_000_000)),
+      "timestamp":String(Int64(Date().timeIntervalSince1970 * 1000))]
+    var output = fields.mapValues(JSON.string)
+    output["sign"] = .string(signature(fields,secret:configuration["app_secret"].text))
+    output["body"] = .string(try key.map { try STSP.aes(Data(plain.utf8),key:$0,encrypt:true).base64EncodedString() } ?? STSP.rsa(plain,config:configuration))
+    return .object(output)
+  }
+
+  /// Strict type-1 recovery: bounded complete blocks, canonical representative, >=8 FF bytes.
+  static func recoverAuthentication(_ raw: Data, configuration: JSON) throws -> JSON {
+    guard !raw.isEmpty, raw.count <= 1_048_576, raw.count % 256 == 0 else { throw CheryError.protocolError }
+    let publicKey = try STSP.publicKey(configuration)
+    guard let external = SecKeyCopyExternalRepresentation(publicKey,nil) as Data? else { throw CheryError.protocolError }
+    let modulus = try rsaModulus(external)
+    var output = Data()
+    for offset in stride(from:0,to:raw.count,by:256) {
+      let chunk = raw.subdata(in:offset..<offset+256)
+      guard chunk.lexicographicallyPrecedes(modulus),
+            let transformed = SecKeyCreateEncryptedData(publicKey,.rsaEncryptionRaw,chunk as CFData,nil) as Data? else { throw CheryError.protocolError }
+      let block = [UInt8](transformed)
+      guard block.count == 256, block[0] == 0, block[1] == 1,
+            let end = block[2...].firstIndex(of:0), end >= 10,
+            block[2..<end].allSatisfy({ $0 == 255 }) else { throw CheryError.protocolError }
+      output.append(contentsOf:block[(end+1)...])
+    }
+    guard let text = String(data:output,encoding:.utf8) else { throw CheryError.protocolError }
+    return try JSON.parse(text)
+  }
+  private static func rsaModulus(_ der: Data) throws -> Data {
+    let bytes = [UInt8](der); var i = 0
+    func field(_ expected: UInt8, limit: Int) throws -> [UInt8] {
+      guard i + 2 <= limit, bytes[i] == expected else { throw CheryError.protocolError }; i += 1
+      var size = Int(bytes[i]); i += 1
+      if size >= 128 {
+        let width = size & 127; guard (1...2).contains(width), i + width <= limit else { throw CheryError.protocolError }
+        size = 0; for _ in 0..<width { size = size << 8 | Int(bytes[i]); i += 1 }
+      }
+      guard size <= limit - i else { throw CheryError.protocolError }
+      return Array(bytes[i..<i+size])
+    }
+    let sequence = try field(0x30,limit:bytes.count)
+    guard i + sequence.count == bytes.count else { throw CheryError.protocolError }
+    let number = try field(0x02,limit:bytes.count)
+    let modulus = number.count == 257 && number[0] == 0 ? Array(number.dropFirst()) : number
+    guard modulus.count == 256 else { throw CheryError.protocolError }
+    return Data(modulus)
+  }
+}

@@ -1,0 +1,189 @@
+// Runs actual ArkTS source after TS transpilation with a local crypto provider shim.
+// No native HarmonyOS provider, live network, real account or vehicle is used.
+import assert from 'node:assert/strict';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { createCipheriv, createDecipheriv, createHash, privateDecrypt, privateEncrypt, generateKeyPairSync, constants } from 'node:crypto';
+
+const require = createRequire(import.meta.url);
+const ts = require(process.env.CHERY_TYPESCRIPT_PATH || 'typescript');
+const sourceRoot = new URL('../chery/src/main/ets/', import.meta.url);
+const dir = mkdtempSync(join(tmpdir(), 'jetour-arkts-readonly-'));
+const vector = JSON.parse(readFileSync(new URL('../../protocol/jetour_stsp_vectors.json', import.meta.url), 'utf8'));
+let scenarios = 0;
+
+try {
+  // Reuse the established platform shim text without executing the broader suite.
+  const prior = readFileSync(new URL('./contract.mjs', import.meta.url), 'utf8');
+  const start = prior.indexOf('const adapter=`') + 'const adapter=`'.length;
+  const end = prior.indexOf('\n`;', start);
+  assert(start > 0 && end > start);
+  writeFileSync(join(dir, 'adapter.mjs'), prior.slice(start, end));
+  for (const name of ['Protocol', 'STSP', 'JetourSTSP']) {
+    const source = readFileSync(new URL(name + '.ets', sourceRoot), 'utf8')
+      .replace(/from '@kit\.[^']+'/g, "from './adapter.mjs'")
+      .replace(/from '\.\/(Protocol|STSP)'/g, "from './$1.mjs'");
+    const result = ts.transpileModule(source, { reportDiagnostics: true,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } });
+    assert.equal((result.diagnostics || []).filter(d => d.category === ts.DiagnosticCategory.Error).length, 0, name);
+    writeFileSync(join(dir, name + '.mjs'), result.outputText);
+  }
+  const { JetourSTSPClient, normalizeJetourSTSPState } = await import('file://' + join(dir, 'JetourSTSP.mjs'));
+  const { StspConfig, StspCrypto } = await import('file://' + join(dir, 'STSP.mjs'));
+
+  for (const row of vector.crypto) {
+    assert.equal(Buffer.from(await StspCrypto.digest('SHA256', row.canonical)).toString('base64').toUpperCase(), row.signature);
+    assert.equal(Buffer.from(await StspCrypto.aesKey(row.aesKeyInput)).toString('hex'), row.sessionKeyHex);
+    assert.equal(Buffer.from(await StspCrypto.aes(Buffer.from(row.plainJson), row.aesKeyInput, false)).toString('base64'), row.encryptedBody);
+    assert.equal(Buffer.from(await StspCrypto.aes(Buffer.from(row.encryptedBody, 'base64'), row.aesKeyInput, true)).toString(), row.plainJson);
+    scenarios++;
+  }
+
+  const beforeList = JSON.stringify(vector.vehicles.input);
+  const merged = JetourSTSPClient.mergeVehicles(vector.vehicles.input);
+  assert.deepEqual(merged.map(v => v.vin), vector.vehicles.expectedVINs);
+  assert.deepEqual(merged.map(v => v.jetourListSources), vector.vehicles.sources);
+  assert.equal(merged[0].modelCode, 'fixture-model');
+  assert(!('nickname' in merged[0]));
+  assert.equal(JSON.stringify(vector.vehicles.input), beforeList);
+  for (const bad of [{ bindDtos: [], grantDtos: null }, { bindDtos: [{ vin: 'invalid' }], grantDtos: [] },
+    { bindDtos: [vector.vehicles.input.bindDtos[0], vector.vehicles.input.bindDtos[0]], grantDtos: [] }]) {
+    assert.throws(() => JetourSTSPClient.mergeVehicles(bad));
+  }
+  scenarios++;
+  const beforeState = JSON.stringify(vector.state.input);
+  const normalized = normalizeJetourSTSPState(vector.state.input);
+  for (const [key, value] of Object.entries(vector.state.expected)) assert.deepEqual(normalized[key], value, key);
+  assert.equal(JSON.stringify(vector.state.input), beforeState);
+  for (const value of [null, '1', 1, {}, true]) {
+    assert.equal(normalizeJetourSTSPState({ lockParameter: value }).doorLock, value === true ? '0' : '0xFFFF');
+  }
+  assert.equal(normalizeJetourSTSPState({ lockParameter: false }).doorLock, '1');
+  const emptyRaw = {};
+  const emptyNormalized = normalizeJetourSTSPState(emptyRaw);
+  for (const key of ['frontLeftDoor', 'frontRightDoor', 'backLeftDoor', 'backRightDoor']) assert.equal(emptyNormalized[key], '0xFFFF');
+  assert(!('stspRawTrunkDoor' in emptyNormalized)); assert.deepEqual(emptyRaw, {});
+  scenarios++;
+
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const config = StspConfig.fromJson(JSON.stringify({ base_url: 'https://fixture.example', app_id: 'fixture-app',
+    app_secret: 'fixture-only-key', public_key_base64: rsa.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), brand: 'chery' }));
+  const vin = vector.vehicles.expectedVINs[0];
+  const AUTH = '/app-vehicle/v1/appKey/sdkAuth';
+  const LIST = '/app-btkey/v1/btKey/queryBindList';
+  const STATE = '/app-vehicle/v2/appVehicle/queryVehStatusEV';
+  const PERMISSIONS = '/app-vehicle/v1/appVehicle/getVehFuns';
+  const secretFor = token => 'fixture-server-key-' + token;
+  const keyFor = secret => Buffer.from(createHash('md5').update(secret).digest('hex').slice(8, 24));
+  function decryptAES(base64, secret) {
+    const cipher = createDecipheriv('aes-128-ecb', keyFor(secret), null);
+    return Buffer.concat([cipher.update(Buffer.from(base64, 'base64')), cipher.final()]).toString();
+  }
+  function unwrapRequest(base64) {
+    const raw = privateDecrypt({ key: rsa.privateKey, padding: constants.RSA_NO_PADDING }, Buffer.from(base64, 'base64'));
+    assert.equal(raw[0], 0); assert.equal(raw[1], 2);
+    const end = raw.indexOf(0, 2); assert(end >= 10);
+    return raw.subarray(end + 1).toString();
+  }
+  function response(value, route, token, auth = false) {
+    const plain = Buffer.from(JSON.stringify(value));
+    let bytes;
+    if (auth) bytes = privateEncrypt({ key: rsa.privateKey, padding: constants.RSA_PKCS1_PADDING }, plain);
+    else {
+      const cipher = createCipheriv('aes-128-ecb', keyFor(secretFor(token)), null);
+      bytes = Buffer.concat([cipher.update(plain), cipher.final()]);
+    }
+    return { status: 200, body: JSON.stringify({ apiCode: '/jetour.mychery.com:86' + route,
+      status: 'SUCCEED', errorCode: '200', body: bytes.toString('base64') }) };
+  }
+  function server() {
+    return {
+      calls: [], list: structuredClone(vector.vehicles.input), wrongVin: false, wrongRoute: false, failedCode: false, wrongUser: false,
+      async request(method, url, headers, body) {
+        const route = new URL(url).pathname;
+        this.calls.push({ method, url, route, headers, body });
+        assert.equal(method, 'POST'); assert.equal(new URL(url).origin, 'https://fixture.example');
+        for (const key of ['tenantId', 'channelCode', 'channel_code', 'X-BIZ-BRAND']) assert.equal(headers[key], 'jetour');
+        const token = headers.Access_token;
+        const wire = JSON.parse(body);
+        assert.equal(wire.apiCode, route); assert.match(wire.randomstr, /^[a-f0-9]{32}$/);
+        const plain = route === AUTH ? unwrapRequest(wire.body) : decryptAES(wire.body, secretFor(token));
+        let canonical = '';
+        for (const key of Object.keys(wire).filter(key => key !== 'sign').sort()) canonical += key + '=' + String(key === 'body' ? plain : wire[key]).trim() + '&';
+        assert.equal(wire.sign, createHash('sha256').update(canonical + 'secretKey=fixture-only-key').digest('base64').toUpperCase());
+        const input = JSON.parse(plain);
+        if (route === AUTH) {
+          assert.equal(input.userId, ''); assert.equal(input.phoneSn, createHash('md5').update(this.device || 'fixture-device').digest('hex'));
+          assert.equal(input.osType, 'ANDROID'); assert.equal(input.osVersion, '33');
+          return response({ userId: 'fixture-user-' + token, aesKey: secretFor(token) }, route, token, true);
+        }
+        assert.equal(input.userId, 'fixture-user-' + token);
+        if (route === LIST) { assert.equal(input.brandCode, 'JETOUR'); return response(this.list, route, token); }
+        assert.equal(input.vin, vin);
+        let value;
+        if (route === STATE) value = { ...vector.state.input, vin: this.wrongVin ? vector.vehicles.expectedVINs[1] : vin };
+        else { assert.equal(route, PERMISSIONS); value = { vin, funs: [{ cmdCode: '00714' }] }; }
+        if (this.wrongUser) value.userId = 'another-user';
+        if (this.failedCode) return { status: 200, body: JSON.stringify({ status: 'SUCCEED', errorCode: '616', body: '' }) };
+        const result = response(value, route, token);
+        if (this.wrongRoute) { const envelope = JSON.parse(result.body); envelope.apiCode = 'https://other.example' + route; result.body = JSON.stringify(envelope); }
+        return result;
+      }
+    };
+  }
+  const fake = server(); const client = new JetourSTSPClient(config, 'token-one', 'fixture-device', fake);
+  config.base_url = 'https://mutated.invalid'; config.brand = 'mutated';
+  assert.equal(await client.authenticate(), 'fixture-user-token-one');
+  const state = await client.state(vin); assert.equal(state.doorLock, '0'); assert.equal(state.electricitySurplus, null);
+  assert.deepEqual(await client.permissions(vin), { vin, funs: [{ cmdCode: '00714' }] });
+  assert.equal(fake.calls.filter(call => call.route === AUTH).length, 1);
+  assert.equal(fake.calls.filter(call => call.route === LIST).length, 2);
+  assert(!client.toString().includes('token-one')); scenarios++;
+
+  fake.list = { bindDtos: [], grantDtos: [] };
+  const stateCount = fake.calls.filter(call => call.route === STATE).length;
+  await assert.rejects(client.state(vin), error => error.kind === 'authentication');
+  assert.equal(fake.calls.filter(call => call.route === STATE).length, stateCount);
+  const count = fake.calls.length; await assert.rejects(client.state('invalid'), error => error.kind === 'invalidInput');
+  assert.equal(fake.calls.length, count); scenarios++;
+
+  fake.list = { bindDtos: [], grantDtos: [{ vin }] };
+  assert.equal((await client.vehicles())[0].jetourListSources[0], 'granted');
+  client.updateCredentials('token-two', 'fixture-device');
+  assert.equal((await client.state(vin)).vin, vin);
+  assert.equal(fake.calls.filter(call => call.route === AUTH).length, 2);
+  client.updateCredentials('token-two', 'fixture-device-2'); fake.device = 'fixture-device-2';
+  await client.authenticate(); assert.equal(fake.calls.filter(call => call.route === AUTH).length, 3); scenarios++;
+
+  fake.wrongVin = true; await assert.rejects(client.state(vin), error => error.kind === 'protocol'); fake.wrongVin = false;
+  fake.wrongRoute = true; await assert.rejects(client.state(vin), error => error.kind === 'protocol'); fake.wrongRoute = false;
+  fake.failedCode = true; await assert.rejects(client.permissions(vin), error => error.kind === 'business' && error.code === '616'); fake.failedCode = false;
+  fake.wrongUser = true;
+  await assert.rejects(client.state(vin), error => error.kind === 'protocol');
+  await assert.rejects(client.permissions(vin), error => error.kind === 'protocol');
+  fake.wrongUser = false;
+  scenarios++;
+
+  const freshConfig = StspConfig.fromJson(JSON.stringify({ ...config, base_url: 'https://fixture.example' }));
+  let failures = 0;
+  const noRetry = new JetourSTSPClient(freshConfig, 'fixture', 'fixture-device', { async request() { failures++; throw Error('local fake transport failure'); } });
+  await assert.rejects(noRetry.authenticate()); assert.equal(failures, 1); scenarios++;
+
+  const invalidPad = Buffer.alloc(256, 0xff); invalidPad[0] = 0; invalidPad[1] = 1; invalidPad[3] = 0x77; invalidPad[230] = 0;
+  const invalidSignature = privateEncrypt({ key: rsa.privateKey, padding: constants.RSA_NO_PADDING }, invalidPad).toString('base64');
+  const badRsa = new JetourSTSPClient(freshConfig, 'fixture', 'fixture-device', { async request() { return { status: 200,
+    body: JSON.stringify({ status: 'SUCCEED', errorCode: '200', body: invalidSignature }) }; } });
+  await assert.rejects(badRsa.authenticate(), error => error.kind === 'protocol'); scenarios++;
+
+  let release;
+  const held = new JetourSTSPClient(freshConfig, 'fixture', 'fixture-device', { async request() {
+    await new Promise(resolve => { release = resolve; }); return response({ userId: 'fixture-user', aesKey: 'fixture-key' }, AUTH, 'fixture', true);
+  } });
+  const pending = held.authenticate(); while (!release) await new Promise(resolve => setTimeout(resolve, 1));
+  await assert.rejects(held.authenticate(), error => error.kind === 'busy');
+  assert.throws(() => held.updateCredentials('new-token', 'fixture-device'), error => error.kind === 'busy');
+  release(); assert.equal(await pending, 'fixture-user'); scenarios++;
+  console.log(JSON.stringify({ module: 'JetourSTSP ArkTS source', scenarios, result: 'passed', nativeProvider: 'not tested', liveNetwork: false }));
+} finally { rmSync(dir, { recursive: true, force: true }); }

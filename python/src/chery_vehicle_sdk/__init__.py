@@ -5,7 +5,7 @@ from .stores import MemoryStore, MacOSKeychainStore, EncryptedFileStore, import_
 from .errors import (CheryError, AuthenticationError, BusinessError, ProtocolError, TransportError,
                      UnsupportedFeature, CommandTimeout, CommandUncertain)
 
-__version__ = "0.15.2"
+__version__ = "0.16.0"
 __all__ = ["control_catalog", "CheryClient", "Config", "Session", "VehicleState", "CommandTicket", "CommandResult",
            "MemoryStore", "MacOSKeychainStore", "EncryptedFileStore", "import_validation_session",
            "CheryError", "AuthenticationError", "BusinessError", "ProtocolError", "TransportError",
@@ -43,3 +43,6 @@ __all__ += ['LocalCaptchaSolver']
 
 from .chery_features import chery_features
 __all__ += ['chery_features']
+
+from .jetour_stsp import JetourSTSPClient, normalize_jetour_stsp_state
+__all__ += ['JetourSTSPClient', 'normalize_jetour_stsp_state']

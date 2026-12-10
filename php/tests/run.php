@@ -137,3 +137,5 @@ echo "Browserless helper checks passed\n";
 $featureCases=json_decode(file_get_contents(__DIR__.'/vehicle_capability_vectors.json'),true,512,JSON_THROW_ON_ERROR)['chery_feature_cases'];
 foreach($featureCases as $row){$before=json_encode($row);$out=\CheryVehicleSDK\VehicleCapabilities::cheryFeatures($row['vehicle'],$row['permissions']);foreach($row['expected_paths'] as $path=>$expected){$actual=$out;foreach(explode('.',$path) as $key)$actual=$actual[$key];if($actual!==$expected){throw new \RuntimeException('Feature mismatch: '.$row['name'].' '.$path);}}if($before!==json_encode($row)){throw new \RuntimeException('Mutated feature inputs');}if(str_contains(json_encode($out),'synthetic-address')){throw new \RuntimeException('Raw Bluetooth identity disclosed');}}
 echo "Channel-separated feature checks passed\n";
+
+require __DIR__.'/jetour_stsp.php';

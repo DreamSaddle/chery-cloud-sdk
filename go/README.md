@@ -1,18 +1,20 @@
-# 奇瑞车辆 Go SDK 0.15.2
+# 奇瑞车辆 Go SDK 0.16.0
 
 新增 [STSP平台2车况、权限、常用控制与原始指令实验入口](../docs/stsp.md)，新增控制尚未实车验证。
 
 独立 Go 模块，仅使用标准库，Go 1.22+。协议来自 chery-prod.apk 的分析，适用于 NTSP（车辆 platform=0）和 [DTSP 子集（platform=1）](../docs/dtsp.md)。这是非官方封装，服务端协议变化可能需要更新。
+
+捷途车辆列表、车况和权限读取使用独立的 JetourSTSPClient，见[捷途接入](../docs/jetour-stsp.md)。
 
 ## 安装
 
 在自己的 Go 项目中引用当前源码：
 
 ```sh
-go get github.com/q10283245/chery-cloud-sdk/go@v0.8.1
+go get github.com/q10283245/chery-cloud-sdk/go@v0.16.0
 ```
 
-也可 clone 本仓库后，将模块 replace 到本地 `go` 子目录；发布版本使用 `go/v0.8.1` 子模块 tag；协议仍以 Android 3.7.4 为基线。
+也可 clone 本仓库后，将模块 replace 到本地 `go` 子目录；发布版本使用 `go/v0.16.0` 子模块 tag；协议仍以 Android 3.7.4 为基线。
 
 ## 登录和调用
 

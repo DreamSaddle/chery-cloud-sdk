@@ -1,12 +1,14 @@
 # Chery Cloud SDK / 奇瑞云端车辆 SDK
 
-面向奇瑞汽车、智云互联和奇瑞 QQ 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.15.2**。
+面向奇瑞汽车、智云互联、奇瑞 QQ 和捷途 的非官方云端协议 SDK，提供 **Python、Go、PHP、Swift、Kotlin、ArkTS 六端实现**。当前公开版为 **v0.16.0**。
+
+本版将已有捷途适配同步到六端，使用宿主提供的捷途 SDK token 和稳定设备 ID。详情见[捷途接入](docs/jetour-stsp.md)及[版本说明](docs/release-v0.16.0.md)。
 
 众人拾柴火焰高。欢迎一起补协议、修问题、完善文档。如果这个项目对你有帮助，欢迎点个 **⭐ Star**，让更多有需要的人找到它。
 
 ## 公开范围
 
-这里公开登录鉴权、验证码处理、车辆发现、车况查询、权限与车型能力、云端车控及相关协议说明。覆盖 NTSP、DTSP、STSP、智云互联和奇瑞 QQ；具体接口、账号角色和车型差异以各协议文档为准。
+这里公开登录鉴权、验证码处理、车辆发现、车况查询、权限与车型能力、云端车控及相关协议说明。覆盖 NTSP、DTSP、STSP、智云互联、奇瑞 QQ 和捷途；具体接口、账号角色和车型差异以各协议文档为准。
 
 **蓝牙钥匙不在本仓库公开范围内**：不包含钥匙签发、设备注册、钥匙领取、配对算法、近场认证、蓝牙连接实现、实验 App 或历史材料。云端返回的“是否具备蓝牙钥匙”能力字段仅用于描述车辆配置，不提供钥匙实现。
 
@@ -24,6 +26,7 @@
 | 执行回执 | 区分已受理、执行中、成功、失败与结果未知，保留服务端错误说明，见[回执错误说明](docs/control-result-messages.md) |
 | 智云互联 | 独立登录态、设备验证、车况、控制和规范返回，见[智云接入](docs/zhiyun.md)、[智云返回规范](docs/zhiyun-responses.md) |
 | 奇瑞 QQ | 登录、车主车辆发现、显式 VIN、控制和预约充电，见[QQ 登录](docs/qq-login.md)、[车辆发现](docs/qq-vehicles.md)、[车控](docs/qq-controls.md)、[充电](docs/qq-charging.md) |
+| 捷途 | SDK 会话、绑定与分享车辆列表、车况与权限查询，见[捷途 STSP 接入](docs/jetour-stsp.md) |
 | 行程与能耗 | DTSP 最近行程、记录设置、油耗字段和混动电量，见[行程与油耗](docs/trip-records.md)、[电量与续航](docs/vehicle-energy.md) |
 
 部分功能只有静态分析或离线测试，尚未完成对应车型实测。函数存在不代表车辆具备该硬件，权限未知也不等于没有权限。服务端接口和风控可能变化，欢迎提交脱敏问题和修复。
@@ -60,7 +63,7 @@ chery-sdk permissions
 
 密码登录使用 `chery-sdk login`。多车账号需要明确选择车辆。验证码步骤需要按实际服务端要求完成；示例不会自动发送车控。
 
-Go 模块为 `github.com/q10283245/chery-cloud-sdk/go`，可使用 `go get github.com/q10283245/chery-cloud-sdk/go@v0.15.2`。Swift Package 的产品名保持 `CheryVehicleSDK`。其余端的包名、构建与示例见各自 README 和[原生 SDK 说明](docs/native-sdks.md)。目前以源码分发，不宣称已发布到 PyPI、Packagist、Maven Central 或 OHPM。
+Go 模块为 `github.com/q10283245/chery-cloud-sdk/go`，可使用 `go get github.com/q10283245/chery-cloud-sdk/go@v0.16.0`。Swift Package 的产品名保持 `CheryVehicleSDK`。其余端的包名、构建与示例见各自 README 和[原生 SDK 说明](docs/native-sdks.md)。目前以源码分发，不宣称已发布到 PyPI、Packagist、Maven Central 或 OHPM。
 
 ## 使用与授权边界
 

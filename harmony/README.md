@@ -1,4 +1,6 @@
-# HarmonyOS NEXT / ArkTS 0.15.2
+# HarmonyOS NEXT / ArkTS 0.16.0
+
+新增[捷途 STSP 查询适配](../docs/jetour-stsp.md)，提供当前账号的车辆列表、车况和权限查询。
 
 Stage 模型原生 HAR；CryptoArchitectureKit + NetworkKit，不经过个人服务器。
 

@@ -1,0 +1,226 @@
+package io.github.cheryvehiclesdk
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.math.BigInteger
+import java.security.KeyFactory
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.interfaces.RSAPublicKey
+import java.security.spec.X509EncodedKeySpec
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+
+/** Read-only alternate Jetour profile supplied by the user. No login/SMS or vehicle controls.
+ * Synchronous serialized operations: call on a worker thread. The source Config is copied.
+ */
+class JetourSTSPClient(
+    config: Config, sdkToken: String, deviceId: String,
+    private val transport: HTTPTransport = NativeHTTPTransport(), private val timeoutMillis: Int = 20_000
+) {
+    private val settings = JSONObject(config.values.getJSONObject("stsp").toString())
+    private var token = sdkToken
+    private var device = deviceId
+    private var authenticated: JSONObject? = null
+    private var discovered: List<JSONObject> = emptyList()
+    private var active = false
+    private val random = SecureRandom()
+
+    init {
+        require(validCredential(sdkToken) && validCredential(deviceId) && timeoutMillis > 0)
+        require(settings.getString("base_url") == "https://jetour.mychery.com:86")
+        require(validCredential(settings.getString("app_id")) && validCredential(settings.getString("app_secret")))
+        publicKey(settings)
+    }
+    override fun toString() = "JetourSTSPClient([redacted])"
+
+    @Synchronized fun updateCredentials(sdkToken: String, deviceId: String) = operation {
+        require(validCredential(sdkToken) && validCredential(deviceId))
+        token = sdkToken; device = deviceId; authenticated = null; discovered = emptyList()
+    }
+    /** Returns userId only; session AES material remains private. */
+    @Synchronized fun sdkAuth(): JSONObject = operation {
+        ensureAuthentication()
+        JSONObject().put("userId",authenticated!!.getString("userId"))
+    }
+    @Synchronized fun vehicles(): List<JSONObject> = operation { fetchVehicles() }
+    @Synchronized fun state(vin: String): JSONObject = operation {
+        checkVIN(vin)
+        if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
+        normalizeState(request(STATE,JSONObject().put("userId",authenticated!!.getString("userId")).put("vin",vin),sessionKey()),vin)
+    }
+    @Synchronized fun permissions(vin: String): JSONObject = operation {
+        checkVIN(vin)
+        if (fetchVehicles().none { it.getString("vin") == vin }) throw CheryException("authentication")
+        request(PERMISSIONS,JSONObject().put("userId",authenticated!!.getString("userId")).put("vin",vin),sessionKey()).also {
+            if (it.has("vin") && !it.isNull("vin") && it.opt("vin") != vin) throw CheryException("protocol")
+        }
+    }
+    private inline fun <T> operation(block: () -> T): T {
+        if (active) throw CheryException("busy")
+        active = true
+        try { return block() } finally { active = false }
+    }
+    private fun ensureAuthentication() {
+        if (authenticated != null) return
+        val body = JSONObject().put("userId","").put("phoneSn",md5(device))
+            .put("osType","ANDROID").put("osVersion","33").put("deviceToken","")
+        val result = request(AUTH,body,null)
+        if (result.opt("aesKey") !is String || !validCredential(result.getString("aesKey"))) throw CheryException("protocol")
+        result.put("userId",normalizeUserID(result.opt("userId")))
+        authenticated = result
+    }
+    private fun sessionKey(): ByteArray = derivedKey(authenticated?.getString("aesKey") ?: throw CheryException("authentication"))
+    private fun fetchVehicles(): List<JSONObject> {
+        discovered = emptyList()
+        ensureAuthentication()
+        val raw = request(LIST,JSONObject().put("brandCode","JETOUR").put("userId",authenticated!!.getString("userId")),sessionKey())
+        val merged = mergeVehicles(raw)
+        discovered = merged.map { JSONObject(it.toString()) }
+        return merged
+    }
+    private fun wire(path: String, body: JSONObject, key: ByteArray?): JSONObject {
+        val app = settings.getString("app_id")
+        val plain = body.toString()
+        val salt = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(Locale.ROOT,it.toInt() and 255) }
+        val fields = sortedMapOf("apiCode" to path,"appId" to app,"body" to plain,"randomstr" to salt,
+            "transationid" to app + SimpleDateFormat("yyyyMMddHHmmss",Locale.ROOT).format(Date()) + String.format(Locale.ROOT,"%08d",random.nextInt(100_000_000)),
+            "timestamp" to System.currentTimeMillis().toString())
+        val encrypted = if (key != null) aes(plain.toByteArray(Charsets.UTF_8),key,true) else Cipher.getInstance("RSA/ECB/PKCS1Padding").run {
+            init(Cipher.ENCRYPT_MODE,publicKey(settings)); doFinal(plain.toByteArray(Charsets.UTF_8))
+        }
+        val out = JSONObject(); fields.forEach { (name,value) -> out.put(name,value) }
+        out.put("sign",signature(fields,settings.getString("app_secret")))
+        out.put("body",Base64.getEncoder().encodeToString(encrypted))
+        return out
+    }
+    private fun request(path: String, body: JSONObject, key: ByteArray?): JSONObject {
+        if (path !in setOf(AUTH,LIST,STATE,PERMISSIONS)) throw CheryException("unsupported")
+        val response = transport.request("POST",settings.getString("base_url") + path,
+            mapOf("Content-Type" to "application/json; charset=utf-8","User-Agent" to "okhttp/4.12.0",
+                "Access_token" to token,"tenantId" to "jetour","channelCode" to "jetour",
+                "channel_code" to "jetour","X-BIZ-BRAND" to "jetour"),wire(path,body,key).toString(),timeoutMillis)
+        if (response.status == 401) { authenticated = null; discovered = emptyList(); throw CheryException("authentication") }
+        if (response.status !in 200..299) throw CheryException("http",response.status.toString())
+        if (response.body.toByteArray(Charsets.UTF_8).size > 2_000_000) throw CheryException("protocol")
+        try {
+            val envelope = JSONObject(response.body)
+            if (envelope.opt("status") != "SUCCEED" || envelope.optString("errorCode") != "200")
+                throw STSPException(envelope.optString("errorCode"),envelope.optString("errorMessage"),envelope.optString("extMessage"))
+            if (envelope.has("apiCode") && !envelope.isNull("apiCode") && envelope.opt("apiCode") !in setOf(path,"/jetour.mychery.com:86"+path))
+                throw CheryException("protocol")
+            val encoded = envelope.opt("body") as? String ?: throw CheryException("protocol")
+            val raw = Base64.getDecoder().decode(encoded.filterNot { it in " \t\r\n" })
+            if (raw.isEmpty() || raw.size > 1_048_576) throw CheryException("protocol")
+            val clear = if (key == null) recover(raw,publicKey(settings)) else aes(raw,key,false)
+            val text = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(clear)).toString()
+            return JSONObject(text).also {
+                if (key != null && it.has("userId") && normalizeUserID(it.opt("userId")) != authenticated!!.getString("userId")) throw CheryException("protocol")
+            }
+        } catch (error: CheryException) { throw error }
+        catch (error: STSPException) { throw error }
+        catch (_: Exception) { throw CheryException("protocol") }
+    }
+
+    companion object {
+        private const val AUTH = "/app-vehicle/v1/appKey/sdkAuth"
+        private const val LIST = "/app-btkey/v1/btKey/queryBindList"
+        private const val STATE = "/app-vehicle/v2/appVehicle/queryVehStatusEV"
+        private const val PERMISSIONS = "/app-vehicle/v1/appVehicle/getVehFuns"
+        fun bundled(context: Context, sdkToken: String, deviceId: String, transport: HTTPTransport = NativeHTTPTransport(), timeoutMillis: Int = 20_000) =
+            JetourSTSPClient(Config.bundled(context),sdkToken,deviceId,transport,timeoutMillis)
+        private fun validCredential(value: String) = value.isNotEmpty() && value.toByteArray(Charsets.UTF_8).size <= 8192 && value.none { it.code < 33 || it.code == 127 }
+        private fun checkVIN(vin: String) { if (!Regex("[A-HJ-NPR-Z0-9]{17}").matches(vin)) throw CheryException("invalidInput") }
+        internal fun normalizeUserID(value: Any?): String {
+            if (value is String && value.isNotEmpty() && value.length <= 128 && value.all { it.code in 33..126 }) return value
+            if (value is Number && Regex("[0-9]+").matches(value.toString())) {
+                val number = value.toString().toLongOrNull()
+                if (number != null && number <= 9_007_199_254_740_991L) return number.toString()
+            }
+            throw CheryException("protocol")
+        }
+        private fun publicKey(config: JSONObject): RSAPublicKey {
+            val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(config.getString("public_key_base64")))) as RSAPublicKey
+            require(key.modulus.bitLength() == 2048); return key
+        }
+        private fun md5(value: String) = MessageDigest.getInstance("MD5").digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.ROOT,it.toInt() and 255) }
+        internal fun derivedKey(value: String) = md5(value).substring(8,24).toByteArray(Charsets.US_ASCII)
+        internal fun signature(fields: Map<String,String>, secret: String): String {
+            val canonical = fields.toSortedMap().entries.joinToString("") { it.key+"="+it.value.trim { c -> c.isWhitespace() }+"&" } + "secretKey=" + secret
+            return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))).uppercase(Locale.ROOT)
+        }
+        internal fun aes(input: ByteArray, key: ByteArray, encrypt: Boolean): ByteArray {
+            if (key.size != 16) throw CheryException("protocol")
+            return Cipher.getInstance("AES/ECB/PKCS5Padding").run {
+                init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE,SecretKeySpec(key,"AES")); doFinal(input)
+            }
+        }
+        internal fun recover(raw: ByteArray, key: RSAPublicKey): ByteArray {
+            val size = (key.modulus.bitLength()+7)/8
+            if (raw.isEmpty() || raw.size > 1_048_576 || raw.size % size != 0) throw CheryException("protocol")
+            val out = java.io.ByteArrayOutputStream()
+            for (offset in raw.indices step size) {
+                val number = BigInteger(1,raw.copyOfRange(offset,offset+size))
+                if (number >= key.modulus) throw CheryException("protocol")
+                val recovered = number.modPow(key.publicExponent,key.modulus).toByteArray()
+                val block = ByteArray(size)
+                val count = minOf(size,recovered.size)
+                System.arraycopy(recovered,recovered.size-count,block,size-count,count)
+                val end = (2 until size).firstOrNull { block[it] == 0.toByte() } ?: throw CheryException("protocol")
+                if (block[0] != 0.toByte() || block[1] != 1.toByte() || end < 10 || (2 until end).any { block[it] != 0xff.toByte() }) throw CheryException("protocol")
+                out.write(block,end+1,size-end-1)
+            }
+            return out.toByteArray()
+        }
+        internal fun mergeVehicles(raw: JSONObject): List<JSONObject> {
+            if (!raw.has("bindDtos") && !raw.has("grantDtos")) throw CheryException("protocol")
+            val merged = linkedMapOf<String,JSONObject>()
+            for ((field,source) in listOf("bindDtos" to "bound","grantDtos" to "granted")) {
+                val groupVINs = mutableSetOf<String>()
+                val entries = if (!raw.has(field) || raw.isNull(field)) JSONArray() else raw.opt(field) as? JSONArray ?: throw CheryException("protocol")
+                if (entries.length() > 4096) throw CheryException("protocol")
+                for (i in 0 until entries.length()) {
+                    val row = entries.opt(i) as? JSONObject ?: throw CheryException("protocol")
+                    val vin = row.opt("vin") as? String ?: throw CheryException("protocol")
+                    try { checkVIN(vin) } catch (_: CheryException) { throw CheryException("protocol") }
+                    if (!groupVINs.add(vin)) throw CheryException("protocol")
+                    val saved = merged[vin]
+                    if (saved == null) merged[vin] = JSONObject(row.toString()).put("jetourListSources",JSONArray().put(source))
+                    else {
+                        row.keys().forEach { name -> if (name != "jetourListSources" && !saved.has(name)) saved.put(name,row.get(name)) }
+                        val sources = saved.getJSONArray("jetourListSources")
+                        if ((0 until sources.length()).none { sources.getString(it) == source }) sources.put(source)
+                    }
+                }
+            }
+            return merged.values.toList()
+        }
+        internal fun normalizeState(raw: JSONObject, vin: String): JSONObject {
+            if (raw.opt("vin") != vin) throw CheryException("protocol")
+            val out = JSONObject(raw.toString())
+            if (raw.has("doorLock")) out.put("stspRawDoorLock",raw.get("doorLock"))
+            out.put("doorLock",when (raw.opt("lockParameter")) { true -> "0"; false -> "1"; else -> "0xFFFF" })
+            for ((source,target) in listOf("lfbfDoor" to "frontLeftDoor","rhbfDoor" to "frontRightDoor","lrbfDoor" to "backLeftDoor","rrbfDoor" to "backRightDoor")) {
+                val value = raw.opt(source)
+                val valid = (value is String && value in setOf("0","1")) ||
+                    (value is Number && value !is Float && value !is Double && value.toLong() in 0L..1L)
+                out.put(target,if (valid) value else "0xFFFF")
+            }
+            for ((source,target) in listOf("soc" to "electricitySurplus","electricEnduranceMileage" to "electricitymileage","latitude" to "lat","longitude" to "lon"))
+                if (out.has(source)) out.put(target,out.get(source))
+            if (out.has("trunkDoor")) {
+                out.put("stspRawTrunkDoor",raw.get("trunkDoor"))
+                out.put("trunkDoor",when (raw.opt("trunkDoor")) { "1",1 -> "1"; "2",2 -> "0"; else -> "0xFFFF" })
+            }
+            out.remove("latitude"); out.remove("longitude")
+            return out
+        }
+    }
+}
