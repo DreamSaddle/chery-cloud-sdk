@@ -3,6 +3,7 @@ package cherysdk
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 type TripParams struct {
@@ -60,12 +61,20 @@ func (c *Client) LastTripDetail(ctx context.Context, vin string) (any, error) {
 	return c.tripRecord(ctx, vin, "lastTimeDetailed", TripParams{})
 }
 
-// OneDayTrips 查询单日行程记录
+// OneDayTrips reads trips for one calendar date in yyyy-MM-dd format.
 func (c *Client) OneDayTrips(ctx context.Context, vin, searchDate string) (any, error) {
+	date, err := time.Parse("2006-01-02", searchDate)
+	if err != nil || date.Format("2006-01-02") != searchDate {
+		return nil, fmt.Errorf("searchDate must be a valid yyyy-MM-dd date")
+	}
 	return c.tripRecord(ctx, vin, "oneDay", TripParams{searchDate: searchDate})
 }
 
-// SwitchOperate 设置行程开关
+// SwitchOperate explicitly changes trip recording: 0 disables it, 1 enables it.
+// This is a write operation and is never called by a trip query.
 func (c *Client) SwitchOperate(ctx context.Context, vin string, switchState int) (any, error) {
+	if switchState != 0 && switchState != 1 {
+		return nil, fmt.Errorf("switchState must be 0 or 1")
+	}
 	return c.tripRecord(ctx, vin, "switchOperate", TripParams{switchState: switchState})
 }
